@@ -107,10 +107,13 @@ When a new Web client connects, the server first sends the current PTY dimension
 The Web client does not change the PTY's logical columns based on browser width. Instead, it maintains the server PTY's `rows/cols` and applies CSS proportional scaling to `xterm`'s actual rendering area:
 
 - Width adjusts to fit the available browser width, allowing both zooming in and out
-- If height exceeds, the terminal container handles scrolling
 - Desktop and mobile use the same scaling logic
 
 ### Mobile Operations
+
+Swipe vertically with one finger to browse a shell's scrollback. When a full-screen program handles mouse wheel input, the same gesture sends wheel events to that program.
+
+Tap **阅读模式** (Reading mode) in the status bar to read a snapshot while the terminal continues running. Swipe vertically through the pages. Shell transcripts wrap to the screen width. Full-screen snapshots preserve their rows and columns, so you can swipe horizontally across wide pages. The browser keeps up to 120 sampled frames and may skip intermediate redraws. Tap **返回终端** (Return to terminal) to resume interaction.
 
 Tap the Web terminal to bring up the keyboard, then start dictation from the keyboard. When iOS revises part of a longer phrase, the terminal removes the old text and inserts the correction.
 
