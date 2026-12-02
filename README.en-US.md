@@ -113,7 +113,7 @@ The Web client does not change the PTY's logical columns based on browser width.
 
 Swipe vertically with one finger to browse a shell's scrollback. When a full-screen program handles mouse wheel input, the same gesture sends wheel events to that program.
 
-Tap **阅读模式** (Reading mode) to enlarge the live terminal. Swipe horizontally to pan the local viewport or vertically to scroll as usual. The server grid keeps its dimensions. Tap **返回终端** (Return to terminal) to restore the fitted view.
+Tap **阅读模式** (Reading mode) at the far right of the status bar to enlarge the live terminal while preserving the server grid. Swipe horizontally to pan the local viewport. A slow vertical drag takes at least 40 pixels to trigger a scroll step. Fast swipes send a limited number of wheel events per touch update. Tap **返回终端** (Return to terminal) to restore the fitted view.
 
 Tap the Web terminal to bring up the keyboard, then start dictation from the keyboard. When iOS revises part of a longer phrase, the terminal removes the old text and inserts the correction.
 

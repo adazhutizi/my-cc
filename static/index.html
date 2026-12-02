@@ -348,7 +348,7 @@
   </div>
 </div>
 <style>
-  #reader-toggle { display: none; }
+  #reader-toggle { display: none; margin-left: auto; margin-right: env(safe-area-inset-right, 0px); flex: none; }
   @media (pointer: coarse), (max-width: 768px) {
     #reader-toggle { display: inline-block; }
   }
@@ -974,7 +974,7 @@ handleCommittedInput(event, keyPressHandled) {
       var dx = e.touches[0].clientX - touchScrollState.startX;
       var dy = currentY - touchScrollState.startY;
       if (!touchScrollState.axis) {
-        if (Math.max(Math.abs(dx), Math.abs(dy)) < 5) return;
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
         touchScrollState.axis = Math.abs(dx) > Math.abs(dy) ? "horizontal" : "vertical";
       }
       if (touchScrollState.axis === "horizontal") {
@@ -985,6 +985,8 @@ handleCommittedInput(event, keyPressHandled) {
     var deltaY = touchScrollState.startY - currentY + touchScrollState.remainder;
     var cellHeight = term._core && term._core._renderService && term._core._renderService.dimensions.css.cell.height;
     var lineHeight = cellHeight || term.options.fontSize || 14;
+    // A single wheel tick can advance several rows in a full-screen app.
+    if (reading) lineHeight = Math.max(40, lineHeight * 2);
     var lines = Math.trunc(deltaY / lineHeight);
 
     if (lines !== 0) {
@@ -997,7 +999,8 @@ handleCommittedInput(event, keyPressHandled) {
         // xterm measures coordinates in its unscaled terminal grid.
         var x = bounds.left + (touch.clientX - bounds.left) * screen.offsetWidth / bounds.width;
         var y = bounds.top + (touch.clientY - bounds.top) * screen.offsetHeight / bounds.height;
-        for (var step = 0; step < Math.abs(lines); step++) {
+        var ticks = reading ? Math.min(2, Math.abs(lines)) : Math.abs(lines);
+        for (var step = 0; step < ticks; step++) {
           screen.dispatchEvent(new WheelEvent('wheel', {
             bubbles: true, cancelable: true, clientX: x, clientY: y,
             deltaMode: WheelEvent.DOM_DELTA_LINE, deltaY: Math.sign(lines)
