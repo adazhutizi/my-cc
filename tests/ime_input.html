@@ -1,0 +1,213 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>终端输入法回归测试</title>
+<pre id="result">运行中</pre>
+<div id="terminal"></div>
+<script type="module">
+// 从仓库根目录运行 python -m http.server，然后打开 /tests/ime_input.html。
+const html = await (await fetch('../static/index.html')).text();
+const page = new DOMParser().parseFromString(html, 'text/html');
+const bundle = document.createElement('script');
+bundle.textContent = page.querySelector('script').textContent;
+document.head.appendChild(bundle);
+
+const term = new Terminal();
+term.open(document.querySelector('#terminal'));
+const field = term.textarea;
+const sent = [];
+term.onData(text => sent.push(text));
+const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+
+function key(type, keyCode) {
+  field.dispatchEvent(new KeyboardEvent(type, { keyCode, which: keyCode, bubbles: true, cancelable: true }));
+}
+function input(text, inputType = 'insertText', isComposing = false) {
+  field.value += text;
+  field.dispatchEvent(new InputEvent('input', { inputType, data: text, isComposing, bubbles: true, composed: true }));
+}
+function expect(label, ...expected) {
+  if (JSON.stringify(sent) !== JSON.stringify(expected)) {
+    throw new Error(label + ' expected ' + JSON.stringify(expected) + ', got ' + JSON.stringify(sent));
+  }
+  sent.length = 0;
+}
+
+try {
+  key('keydown', 229);
+  await tick(); // iOS 听写：轮询先于 DOM 更新。
+  input('今');
+  key('keyup', 229);
+  key('keydown', 229);
+  input('天'); // 另一种顺序：input 先于轮询。
+  key('keyup', 229);
+  await tick();
+  expect('听写追加', '今', '天');
+
+  key('keydown', 8);
+  field.value = field.value.slice(0, -1);
+  field.dispatchEvent(new InputEvent('input', { inputType: 'deleteContentBackward', composed: true }));
+  key('keyup', 8);
+  key('keydown', 229);
+  input('晚开');
+  input('会'); // 一次按键也可能产生多段已提交文字。
+  key('keyup', 229);
+  await tick();
+  expect('退格并改词', '\x7f', '晚开', '会');
+
+  key('keydown', 229);
+  field.value += '好';
+  await tick(); // 兼容仅修改 textarea 的输入法，以及晚到的 input 通知。
+  expect('仅 DOM 变化', '好');
+  field.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: '好', composed: true }));
+  key('keyup', 229);
+  expect('轮询已发送');
+
+  key('keydown', 229);
+  field.dispatchEvent(new CompositionEvent('compositionstart'));
+  input('你', 'insertCompositionText', true);
+  field.dispatchEvent(new CompositionEvent('compositionupdate', { data: '你' }));
+  await tick();
+  expect('组字中');
+  field.dispatchEvent(new CompositionEvent('compositionend', { data: '你' }));
+  key('keyup', 229);
+  await tick();
+  expect('组字提交', '你');
+
+  key('keydown', 229);
+  key('keyup', 229);
+  input('🙂');
+  await tick();
+  expect('keyup 后提交', '🙂');
+  key('keydown', 13);
+  key('keyup', 13);
+  expect('回车', '\r');
+
+  // 长句听写会回改已提交的片段，事件的 data 可以包含整句。
+  const prefix = '今天我们开会讨论下周的项目安排，';
+  key('keydown', 229);
+  input(prefix);
+  key('keyup', 229);
+  expect('长句开头', prefix);
+  key('keydown', 229);
+  field.value = prefix + '明天';
+  field.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: field.value, composed: true }));
+  key('keyup', 229);
+  expect('整句通知只追加新字', '明天');
+
+  key('keydown', 229);
+  field.value = prefix + '明早';
+  await tick(); // 定时器先看见等长的改词，稍后才收到最终通知。
+  field.dispatchEvent(new InputEvent('input', { inputType: 'insertReplacementText', data: '明早', composed: true }));
+  key('keyup', 229);
+  expect('等长改词只替换末字', '\x7f早');
+
+  key('keydown', 229);
+  field.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: field.value, composed: true }));
+  key('keyup', 229);
+  expect('重复通知');
+  key('keydown', 229);
+  input('再说一遍');
+  input('再说一遍');
+  key('keyup', 229);
+  expect('保留有意重复', '再说一遍', '再说一遍');
+
+  key('keydown', 229);
+  const earlier = field.value;
+  field.value += '，然后';
+  await tick();
+  field.value += '出发';
+  field.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: field.value, composed: true }));
+  key('keyup', 229);
+  expect('定时器读到半句后收到整句', '，然后', '出发');
+  key('keydown', 229);
+  field.value = earlier;
+  field.dispatchEvent(new InputEvent('input', { inputType: 'deleteContentBackward', composed: true }));
+  key('keyup', 229);
+  expect('一次删除多个听写字', '\x7f'.repeat(5));
+
+  key('keydown', 13);
+  key('keyup', 13);
+  expect('新行', '\r');
+  key('keydown', 229);
+  input('出发🙂了');
+  key('keyup', 229);
+  key('keydown', 229);
+  field.value = '出发🚗了';
+  field.dispatchEvent(new InputEvent('input', { inputType: 'insertReplacementText', data: '🚗', composed: true }));
+  key('keyup', 229);
+  expect('改写句中字符并保留结尾', '出发🙂了', '\x7f\x7f🚗了');
+  key('keydown', 8);
+  field.value = '出';
+  field.dispatchEvent(new InputEvent('input', { inputType: 'deleteContentBackward', composed: true }));
+  key('keyup', 8);
+  expect('一次原生编辑删除三个听写字符', '\x7f'.repeat(3));
+
+  // iOS 实机：一个 Backspace 的 keydown/keyup 之间连续删除 17 次，再提交 18 字。
+  const draft = '甲'.repeat(33);
+  const revision = '乙'.repeat(18);
+  key('keydown', 13);
+  key('keyup', 13);
+  key('keydown', 229);
+  input(draft);
+  key('keyup', 229);
+  expect('真机长句初稿', '\r', draft);
+  key('keydown', 8);
+  for (let i = 0; i < 17; i++) {
+    field.value = field.value.slice(0, -1);
+    field.dispatchEvent(new InputEvent('input', { inputType: 'deleteContentBackward', composed: true }));
+  }
+  key('keyup', 8);
+  key('keydown', 229);
+  input(revision);
+  key('keyup', 229);
+  await tick();
+  expect('逐次删除并提交定稿', ...Array(17).fill('\x7f'), revision);
+
+  // iOS 的一次修订可以只发退格按键，也可以在同一按键内修改 textarea 数十次。
+  key('keydown', 13);
+  key('keyup', 13);
+  expect('新一轮长句', '\r');
+  function dictate(text) {
+    key('keydown', 229);
+    input(text);
+    key('keyup', 229);
+  }
+  function backspace(changes) {
+    key('keydown', 8);
+    for (let i = 0; i < changes; i++) {
+      field.value = field.value.slice(0, -1);
+      field.dispatchEvent(new InputEvent('input', { inputType: 'deleteContentBackward', composed: true }));
+    }
+    key('keyup', 8);
+  }
+  dictate('甲乙');
+  backspace(0); // 只有按键，原文仍然存在
+  dictate('丙'.repeat(48));
+  backspace(0);
+  dictate('丁'.repeat(7));
+  backspace(35); // 从 57 删到 22，越过了上次无修改的退格位置
+  dictate('戊'.repeat(36));
+  dictate('己');
+  backspace(17);
+  dictate('庚'.repeat(18));
+  await tick();
+  let terminalLine = '';
+  for (const ch of sent.join('')) {
+    terminalLine = ch === '\x7f' ? terminalLine.slice(0, -1) : terminalLine + ch;
+  }
+  if (field.value.length !== 60 || terminalLine !== field.value) {
+    throw new Error('长句多轮改写：输入框 ' + field.value.length + ' 字，终端 ' + terminalLine.length + ' 字');
+  }
+  sent.length = 0;
+  key('keydown', 13);
+  key('keyup', 13);
+  key('keydown', 8);
+  key('keyup', 8);
+  expect('普通终端退格', '\r', '\x7f');
+  document.querySelector('#result').textContent = 'PASS';
+} catch (error) {
+  document.querySelector('#result').textContent = 'FAIL ' + error.message;
+} finally {
+  term.dispose();
+}
+</script>

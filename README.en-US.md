@@ -112,13 +112,17 @@ The Web client does not change the PTY's logical columns based on browser width.
 
 ### Mobile Operations
 
+Tap the Web terminal to bring up the keyboard, then start dictation from the keyboard. When iOS revises part of a longer phrase, the terminal removes the old text and inserts the correction.
+
 The mobile Web client displays a shortcut bar below the terminal to compensate for the soft keyboard's lack of terminal control keys. It currently includes:
 
 - `Esc`, `Tab`, `Shift+Tab`
-- `Ctrl+C`, `Ctrl+D`
-- `Enter`, `Backspace`
+- `Ctrl+C`, `Ctrl+D`, `Ctrl+O`
+- `Enter`
+- `Shift`, `Ctrl`, and `Opt` modifiers
+- `!`, `@`, `#`, `/`, `,`, and `.` (`/` is useful for slash commands)
 - Up, Down, Left, Right arrow keys
-- `/`, for quickly invoking programs that support slash commands
+- A toggle for half-width and full-width punctuation
 
 These buttons do not alter the backend protocol; they fundamentally send normal input bytes or terminal control sequences to the PTY via WebSocket. When the input method pops up, the frontend adjusts the bottom margin based on the browser's visible viewport, keeping the shortcut bar and status bar above the soft keyboard.
 
@@ -139,6 +143,7 @@ src/
 static/
 └── index.html     # xterm.js frontend (embedded at compile time)
 tests/
+├── ime_input.html # Browser input method regression tests
 ├── test_protocol.rs
 └── test_bus.rs
 ```
@@ -155,6 +160,8 @@ cargo run -- /bin/sh
 # View logs
 RUST_LOG=debug cargo run -- claude
 ```
+
+To run the browser input method regression tests, run `python -m http.server 8000 --bind 127.0.0.1` from the repository root and open `http://127.0.0.1:8000/tests/ime_input.html`. The page shows `PASS` when the dictation, text replacement, backspace, and composition tests pass.
 
 ## Dependencies
 

@@ -110,6 +110,8 @@ Web 端不会根据浏览器宽度改变 PTY 的逻辑列数，而是保持服�
 
 ### 移动端操作
 
+在手机上轻点 Web 终端，调出键盘后即可使用输入法的听写功能。iOS 听写长句时可能回头修订几个词，终端会同步删除旧字并写入修订后的文字。
+
 移动端 Web 客户端会在终端下方显示快捷键栏，用于弥补软键盘缺少终端控制键的问题。当前包含：
 
 - `Esc`、`Tab`、`Shift+Tab`
@@ -139,6 +141,7 @@ src/
 static/
 └── index.html     # xterm.js 前端（编译时嵌入）
 tests/
+├── ime_input.html # 浏览器输入法回归测试
 ├── test_protocol.rs
 └── test_bus.rs
 ```
@@ -155,6 +158,8 @@ cargo run -- /bin/sh
 # 查看日志
 RUST_LOG=debug cargo run -- claude
 ```
+
+要运行浏览器输入法回归测试，在仓库根目录执行 `python -m http.server 8000 --bind 127.0.0.1`，然后打开 `http://127.0.0.1:8000/tests/ime_input.html`。页面显示 `PASS` 表示听写、改词、退格和组字用例全部通过。
 
 ## 依赖
 
