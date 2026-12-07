@@ -31,6 +31,7 @@ const cases = [
   { name: 'credentials only', saved: '', expect: 'personal' },
   { name: 'configured personal', saved: 'personal', expect: 'personal' },
   { name: 'configured enterprise', saved: 'enterprise', expect: 'enterprise' },
+  { name: 'initialized enterprise', init: true, expect: 'enterprise' },
   { name: 'personal override', saved: 'enterprise', cli: 'personal', expect: 'personal' },
   { name: 'enterprise override', saved: 'personal', cli: 'enterprise', expect: 'enterprise' },
   { name: 'enterprise without credentials', cli: 'enterprise', expect: 'error' },
@@ -55,11 +56,17 @@ async function check(binary, scenario) {
     delete env.MCC_CONFIG;
     const args = [];
     const config = join(dir, 'my-cc', 'gateway.toml');
-    const credentials = `gateway_url = "http://127.0.0.1:${gateway.address().port}"\npersonal_key = "test"\n`;
+    const credentials = `gateway_url = "http://127.0.0.1:${gateway.address().port}"\npersonal_key = "${randomBytes(32).toString('hex')}"\n`;
     if (scenario.saved !== undefined) {
       await mkdir(join(dir, 'my-cc'));
       const mode = scenario.saved ? `mode = "${scenario.saved}"\n` : '';
       await writeFile(config, mode + credentials);
+    }
+    if (scenario.init) {
+      const init = spawn(binary, ['--init', 'http://127.0.0.1:' + gateway.address().port],
+        { env, stdio: 'ignore', windowsHide: true, timeout: 5000 });
+      assert.deepEqual(await once(init, 'exit'), [0, null]);
+      assert.equal(connections, 0);
     }
     if (scenario.cli) args.push('--mode', scenario.cli);
     const port = await freePort();

@@ -55,23 +55,30 @@ my-cc --mode personal
 my-cc --mode enterprise --config gateway.toml
 ```
 
-Personal mode starts a local web server. In enterprise mode, the workstation connects out to the gateway, where phones and browsers can reach the terminal. To make enterprise mode the default, save the following as the client's `gateway.toml`, using the address and personal key from your gateway administrator.
+Personal mode starts a local web server. To make enterprise mode the default, initialize the client once with your gateway's domain, then start a terminal.
+
+```sh
+my-cc --init gateway.example.com
+my-cc
+```
+
+`--init` creates `gateway.toml` with the enterprise mode, gateway address, and a random personal key, then exits. A bare domain uses HTTPS. For a direct HTTP connection, use `my-cc --init http://gateway.example.com:8080`. Running initialization again for the same gateway preserves your key. If a different configuration already exists, the command prints its path so you can edit it. You can also configure the same personal key manually on multiple devices.
 
 ```toml
 mode = "enterprise"
 gateway_url = "http://gateway.example.com:8080"
-personal_key = "<personal key issued by your administrator>"
+personal_key = "<your own random key, 32 to 512 printable ASCII characters>"
 ```
 
-The default path on Windows is `%APPDATA%\my-cc\gateway.toml`. On macOS and Linux it is `~/.config/my-cc/gateway.toml`, or `$XDG_CONFIG_HOME/my-cc/gateway.toml` when set. To override the path, use `--config` or the `MCC_CONFIG` environment variable. The flag takes precedence.
+On macOS and Linux, initialization and startup both use `~/.config/my-cc/gateway.toml` by default. When `XDG_CONFIG_HOME` is an absolute path, both use `$XDG_CONFIG_HOME/my-cc/gateway.toml`. Only the owner can access the newly created configuration directory and key file. Windows uses `%APPDATA%\my-cc\gateway.toml` by default. On all platforms, `--config` takes precedence over `MCC_CONFIG`, which overrides the default.
 
 ### Mobile access and session switching
 
-- **Open and bookmark a terminal.** Scan the QR code displayed on the workstation at startup. The browser keeps the full `/#scan/…` address. Opening that bookmark works even after the browser loses its login, as long as the original process is online and the key is valid. Anyone with the complete link can operate that terminal.
+- **Open and bookmark a terminal.** Scanning a QR code opens the terminal that displayed it. Anyone with the complete link can view and operate all online terminals registered with the same personal key. The browser keeps the original `/#scan/…` address when you switch terminals. The bookmark works while the original terminal is online and its key is valid.
 - **Recover the original link.** If the phone only has an older process URL or the login page, enter the personal key used to start the terminal and tap **找回扫码链接** (Recover scan link). Choose a terminal if prompted. On the workstation, you can also run `my-cc --qr` in a separate terminal to display the same QR code again.
-- **Switch terminals.** Sign in with your personal key at the gateway home page to see your processes across devices. On mobile, tap a terminal title in the tab strip above the bottom status bar. The strip hides while the keyboard is open or reading mode is active.
+- **Switch terminals.** After scanning or signing in with your key, tap a terminal title above the bottom status bar to switch. Tap **我的进程** to browse by device. The strip hides while the keyboard is open or reading mode is active.
 
-Administrators can run the gateway with Node.js 24+ and pnpm, or use the included Dockerfile to deploy a single HTTP gateway container. A standalone gateway keeps its state in memory. Multiple instances can share state through Redis. [Gateway setup guide](enterprise/README.md) · [Docker deployment](enterprise/README.md#docker)
+Administrators can run the gateway with Node.js 24+ and pnpm or start a single HTTP container with its defaults. The in-memory gateway groups terminals by personal key. Behind a reverse proxy, it reads the client IP and public address from forwarding headers automatically. Multiple instances can share state through Redis. [Gateway setup guide](enterprise/README.md) · [Docker deployment](enterprise/README.md#docker)
 
 ## CLI Arguments
 
@@ -81,6 +88,7 @@ Administrators can run the gateway with Node.js 24+ and pnpm, or use the include
 | `args...` | None | Command arguments (passed after `--`) |
 | `--mode` | Configured `mode`, otherwise `personal` | Select `personal` or `enterprise` for this run |
 | `--config` | `MCC_CONFIG` or `my-cc/gateway.toml` in the user config directory | Client configuration file |
+| `--init <gateway>` | Off | Create an enterprise config and personal key. Can be used with `--config`. |
 | `--qr` | Off | Display the QR code for an online enterprise terminal. Can be used with `--config`. |
 | `--port` | `8080` | Personal web server port |
 | `--token` | None | Personal WebSocket authentication token |

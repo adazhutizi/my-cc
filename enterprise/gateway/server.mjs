@@ -1,20 +1,78 @@
 import http from 'node:http';
 import https from 'node:https';
-import { isIP } from 'node:net';
-import { readFileSync } from 'node:fs';
+import { isIP, SocketAddress } from 'node:net';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
-import { Store } from './store.mjs';
-import { digest, secret, now, online, loadConfig, validId, publicProcess, scanRestoreToken, scanTicket, tabResumeProof, tabSessionValue } from './config.mjs';
+import { LEASE, Store } from './store.mjs';
+import { allowsKey, digest, secret, now, online, loadConfig, keyIdentity, matchesProcess, matchesRestore, validId, publicProcess, scanRestoreToken, scanTicket, tabResumeProof, tabSessionValue } from './config.mjs';
 import { acceptAgent, localTerminal, remoteTerminal, heartbeat } from './transport.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const ACCOUNT_SESSION_TTL = 8 * 3600;
+const ACCOUNT_SESSION_TTL = 24 * 3600;
 const PERSISTENT_COOKIE_MAX_AGE = 2 ** 31 - 1;
 const restorePath = '/api/scan/restore';
 const processPath = /^\/p\/([a-f0-9]{64})\/(terminal|ws)?$/;
 const fail = (code, message) => Object.assign(new Error(message), { status: code });
+const httpCookies = { account: 'mcc', scan: 'mcc-scan', restore: 'mcc-scan-restore' };
+const httpsCookies = { account: '__Host-mcc', scan: '__Host-mcc-scan', restore: '__Secure-mcc-scan-restore' };
+function ipAddress(value) {
+  if (typeof value !== 'string') return;
+  let ip = value.trim();
+  // Some load balancers include the client's port in X-Forwarded-For.
+  const endpoint = /^(?:\[([a-f\d:.]+)\](?::(\d+))?|([\d.]+):(\d+))$/i.exec(ip);
+  if (endpoint) {
+    const [, ipv6, v6port, ipv4, v4port] = endpoint;
+    if (Number(v6port || v4port) > 65535) return;
+    ip = ipv6 || ipv4;
+  }
+  const family = isIP(ip);
+  if (family === 4) return ip;
+  if (family === 6 && !ip.includes('%')) {
+    return new SocketAddress({ address: ip, family: 'ipv6' }).address.replace(/^::ffff:(?=\d+\.)/i, '');
+  }
+}
+function clientIp(req) {
+  const first = req.headers['x-forwarded-for']?.split(',', 1)[0];
+  return ipAddress(first) || ipAddress(req.headers['x-real-ip']) || ipAddress(req.socket.remoteAddress) || req.socket.remoteAddress;
+}
+function peerOrigin(address) {
+  const url = typeof address === 'string' && URL.parse(address);
+  if (!url || url.protocol !== 'wss:' || url.href !== url.origin + '/' || url.port === '0' || ['0.0.0.0', '[::]'].includes(url.hostname)) {
+    throw Error('节点地址必须是可连接的 WSS 源');
+  }
+  return url.origin;
+}
+function listenerOrigin(listener, redis) {
+  const { address, port } = listener.address();
+  const wildcard = address === '0.0.0.0' || address === '::';
+  const ip = ipAddress(wildcard ? redis.stream?.localAddress : address);
+  if (!ip || (address === '0.0.0.0' && isIP(ip) !== 4)) throw Error('无法确定节点内网地址，请设置 GATEWAY_ADVERTISE_URL');
+  return peerOrigin('wss://' + (isIP(ip) === 6 ? '[' + ip + ']' : ip) + ':' + port);
+}
+function publicOrigin(req, cfg) {
+  if (cfg.public_origin) return cfg.public_origin;
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const host = forwardedHost || req.headers.host;
+  const proto = req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http');
+  if (!['http', 'https'].includes(proto) || typeof host !== 'string'
+      || !/^(?:[\w.-]+|\[[0-9a-f:.]+\])(?::\d+)?$/i.test(host)) throw fail(400, '入口地址无效');
+  const url = URL.parse(proto + '://' + host);
+  if (!url) throw fail(400, '入口地址无效');
+  const port = req.headers['x-forwarded-port'];
+  if (port) {
+    const number = Number(port);
+    if (!/^\d{1,5}$/.test(port) || number < 1 || number > 65535) throw fail(400, '入口端口无效');
+    const hostPort = forwardedHost && /:(\d+)$/.exec(forwardedHost);
+    if (hostPort && Number(hostPort[1]) !== number) throw fail(400, '入口端口不一致');
+    url.port = port;
+  }
+  return url.origin;
+}
+function cookie(name, value, maxAge, path = '/') {
+  return name + '=' + value + '; Path=' + path + '; HttpOnly; SameSite=Strict; Max-Age=' + maxAge + (name.startsWith('__') ? '; Secure' : '');
+}
 const assets = new Map([
   ['/ui/app.js', ['app.js', 'text/javascript']], ['/ui/terminal-viewport.js', ['terminal-viewport.js', 'text/javascript']],
   ['/ui/portal.css', ['portal.css', 'text/css']],
@@ -34,62 +92,65 @@ async function jsonBody(req) {
   } catch { throw fail(400, '无效 JSON'); }
 }
 
-export function createGateway(file, redisUrl = process.env.GATEWAY_REDIS_URL) {
-  let cfg = loadConfig(file), authOK = true;
+export function createGateway(file, redisUrl, env = process.env) {
+  redisUrl ??= env.GATEWAY_REDIS_URL;
+  let cfg = loadConfig(file, env), authOK = !redisUrl;
   const initial = cfg;
-  const store = new Store(redisUrl, cfg.namespace || 'my-cc');
-  const node = cfg.cluster?.node_id || 'local';
+  // Each running instance owns a distinct Redis lease, even during a rolling restart.
+  const nodeInstance = redisUrl ? secret(16) : undefined;
+  const node = cfg.cluster?.node_id ?? nodeInstance ?? 'local';
   const agents = new Map(), browsers = new Map(), sockets = new Set();
   const wss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024, perMessageDeflate: false });
   const staticFile = name => readFileSync(resolve(here, 'dist', name));
   const shell = staticFile('index.html'), terminal = staticFile('terminal.html');
   const files = new Map([...assets].map(([path, [name, type]]) => [path, [staticFile(name), type]]));
-  const audit = (event, owner, id) => console.info(JSON.stringify({ time: new Date().toISOString(), event, owner, id }));
-  const valid = g => {
-    const key = g && cfg.keys.get(g.key);
-    return authOK && key && key.owner === g.owner && (!key.expires || key.expires > now());
-  };
-  const ctx = { store, node, agents, valid, audit };
+  const audit = (event, key, id) => console.info(JSON.stringify({ time: new Date().toISOString(), event, identity: keyIdentity(key), id }));
+  const expiry = hash => cfg.keys.get(hash) || Infinity;
+  const valid = g => authOK && g && allowsKey(cfg, g.key) && expiry(g.key) > now();
+  const canAccess = (g, p) => valid(g) && p && g.key === p.key;
   async function ready() {
-    if (!authOK || !await store.revision(cfg.revision, cfg.fingerprint)) throw fail(503, '凭据配置尚未同步');
+    if (!authOK) throw fail(503, '网关尚未就绪');
+    if (!await store.revision(cfg.revision, cfg.fingerprint, cfg.legacyFingerprints)) throw fail(503, '凭据配置尚未同步');
   }
   function credential(key) {
     if (typeof key !== 'string' || key.length < 32 || key.length > 512) return null;
-    const hash = digest(key), g = { owner: cfg.keys.get(hash)?.owner, key: hash };
+    const hash = digest(key);
+    if (!cfg.keys.has(hash) && (key.trim() !== key || /[^\x20-\x7e]/.test(key))) return null;
+    const g = { key: hash };
     return valid(g) ? g : null;
-  }
-  const cookieNames = cfg.secure ? ['__Host-mcc', '__Host-mcc-scan'] : ['mcc', 'mcc-scan'];
-  const restoreName = cfg.secure ? '__Secure-mcc-scan-restore' : 'mcc-scan-restore';
-  function cookie(name, value, maxAge, path = '/') {
-    return name + '=' + value + '; Path=' + path + '; HttpOnly; SameSite=Strict; Max-Age=' + maxAge + (cfg.secure ? '; Secure' : '');
   }
   function cookiesOf(req) {
     return new Map((req.headers.cookie ?? '').split(';').map(v => v.trim().split('=')));
   }
   function sessionRefs(req) {
     const cookies = cookiesOf(req);
-    return cookieNames.map((name, index) => {
+    return [req.cookieNames.account, req.cookieNames.scan].map((name, index) => {
       const value = cookies.get(name) || '';
       const match = /^(?:([a-f0-9]{64})\.(?:[\w-]{22}\.)?)?[\w-]{43}$/.exec(value);
       // Legacy scan cookies and full-account cookies are opaque 43-character tokens.
-      return match && (index === 1 || !match[1]) ? { scope: match[1], hash: digest(value) } : null;
+      return match && (index === 1 || !match[1]) ? { name, scan: index === 1, scope: match[1], hash: digest(value) } : null;
     });
   }
+  async function browserGrant(ref) {
+    if (!ref) return null;
+    const g = await store.session(ref);
+    if (!valid(g) || Boolean(g.scope) !== ref.scan) return null;
+    // The QR source controls the lifetime of the grant. Its key controls terminal access.
+    if (g.scope && !await store.findProcess(g, g.scope)) return null;
+    return { ...g, ref };
+  }
   async function principal(req, target) {
-    const grants = await Promise.all(sessionRefs(req).map(async ref => {
-      if (!ref) return null;
-      const g = await store.session(ref);
-      return valid(g) ? { ...g, ref } : null;
-    }));
+    const grants = await Promise.all(sessionRefs(req).map(browserGrant));
     const [full, scoped] = grants;
-    if (scoped && target === scoped.scope && scoped.owner !== full?.owner) return scoped;
+    if (scoped && full && scoped.key !== full.key && /^[a-f0-9]{64}$/.test(target) &&
+      (target === scoped.scope || canAccess(scoped, await store.findProcess(scoped, target)))) return scoped;
     return full || scoped;
   }
   async function session(req, res, grant, restoreToken) {
-    const remaining = (cfg.keys.get(grant.key).expires || Infinity) - now();
+    const remaining = expiry(grant.key) - now();
     const ttl = Math.min(grant.scope ? PERSISTENT_COOKIE_MAX_AGE : ACCOUNT_SESSION_TTL, remaining);
     if (ttl < 1) throw fail(401, '密钥已过期');
-    const name = cookieNames[grant.scope ? 1 : 0];
+    const name = grant.scope ? req.cookieNames.scan : req.cookieNames.account;
     let value, resume;
     if (grant.scope) {
       const previous = cookiesOf(req).get(name);
@@ -103,26 +164,27 @@ export function createGateway(file, redisUrl = process.env.GATEWAY_REDIS_URL) {
       }
     } else {
       value = secret();
-      await store.set('session:' + digest(value), grant, ttl);
+      await store.set('session:' + digest(value), store.redis ? { ...grant, owner: keyIdentity(grant.key) } : grant, ttl);
     }
     const cookies = [cookie(name, value, ttl)];
-    if (restoreToken) cookies.push(cookie(restoreName, grant.scope + '.' + restoreToken, Math.min(PERSISTENT_COOKIE_MAX_AGE, remaining), restorePath));
+    if (restoreToken) cookies.push(cookie(req.cookieNames.restore, grant.scope + '.' + restoreToken, Math.min(PERSISTENT_COOKIE_MAX_AGE, remaining), restorePath));
     res.setHeader('Set-Cookie', cookies);
     return resume;
   }
   async function processFor(g, id) {
     if (!g) throw fail(401, '请登录网关');
-    const p = await store.get('process:' + id);
-    if (!p || p.owner !== g.owner || (g.scope && (g.scope !== id || g.key !== p.key)) || !valid(p)) throw fail(404, '找不到进程');
+    const p = await store.findProcess(g, id);
+    if (!canAccess(g, p)) throw fail(404, '找不到进程');
     return p;
   }
-  function origin(req) {
-    if (req.headers.origin !== cfg.public_origin) throw fail(403, '来源不符');
+  async function canRestoreTo(source, target) {
+    return target == null || matchesProcess(source, target) ||
+      (typeof target === 'string' && /^[a-f0-9]{64}$/.test(target) && !!await store.findProcess(source, target));
   }
-  function source(req) {
-    const direct = req.socket.remoteAddress || '';
-    const forwarded = req.headers['x-real-ip'];
-    return cfg.trusted_proxies?.includes(direct) && typeof forwarded === 'string' && isIP(forwarded) ? forwarded : direct;
+  function browserRequest(req, checkOrigin) {
+    const origin = publicOrigin(req, cfg);
+    if (checkOrigin && req.headers.origin !== origin) throw fail(403, '来源不符');
+    req.cookieNames = origin.startsWith('https://') ? httpsCookies : httpCookies;
   }
   async function limit(key, limit) {
     if (await store.hits('limit:' + key, 60) > limit) throw fail(429, '请稍后再试');
@@ -130,7 +192,7 @@ export function createGateway(file, redisUrl = process.env.GATEWAY_REDIS_URL) {
   const json = (res, value) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(value)); };
   const html = (res, page) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(page); };
   async function request(req, res) {
-    const url = new URL(req.url, initial.public_origin), path = url.pathname;
+    const url = new URL(req.url, 'http://localhost'), path = url.pathname;
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -141,27 +203,28 @@ export function createGateway(file, redisUrl = process.env.GATEWAY_REDIS_URL) {
       res.setHeader('Content-Type', type);
       return res.end(bytes);
     }
-    if (req.method !== 'GET') origin(req);
+    browserRequest(req, req.method !== 'GET');
     await ready();
     if ((path === '/api/session' || path === '/api/scan/link') && req.method === 'POST') {
-      await limit('ip:' + source(req), 60);
+      await limit('ip:' + clientIp(req), 60);
       const { key, target } = await jsonBody(req);
       const g = credential(key);
       if (!g) throw fail(401, '密钥无效或已过期');
       await limit('key:' + g.key, 60);
+      if (!cfg.keys.has(g.key) && !(await store.list(g)).length) throw fail(401, '这把密钥尚未注册终端');
       if (path === '/api/scan/link') {
         if (target == null) {
-          const rows = (await store.list(g.owner)).filter(p => p.key === g.key && online(p));
+          const rows = (await store.list(g)).filter(online);
           if (rows.length !== 1) return json(res, { processes: rows.map(publicProcess) });
           return json(res, { ticket: scanTicket(key, rows[0].id) });
         }
         if (typeof target !== 'string' || !/^[a-f0-9]{64}$/.test(target)) throw fail(400, '终端地址无效');
-        const p = await processFor({ ...g, scope: target }, target);
+        const p = await processFor(g, target);
         if (!online(p)) throw fail(409, '设备已离线，请在终端重新上线后再试。');
         return json(res, { ticket: scanTicket(key, target) });
       }
       await session(req, res, g);
-      audit('login', g.owner);
+      audit('login', g.key);
       return json(res, { ok: true });
     }
     if (path === '/api/session' && req.method === 'DELETE') {
@@ -173,56 +236,71 @@ export function createGateway(file, redisUrl = process.env.GATEWAY_REDIS_URL) {
       }
       await Promise.all(refs.map(ref => store.endSession(ref)));
       for (const [ws, b] of browsers) if (refs.some(ref => ref.hash === b.ref.hash)) ws.terminate();
-      res.setHeader('Set-Cookie', [...cookieNames.map(n => cookie(n, '', 0)), cookie(restoreName, '', 0, restorePath)]);
+      const { account, scan, restore } = req.cookieNames;
+      res.setHeader('Set-Cookie', [cookie(account, '', 0), cookie(scan, '', 0), cookie(restore, '', 0, restorePath)]);
       return json(res, { ok: true });
     }
     if (path === '/api/scan/redeem' && req.method === 'POST') {
-      await limit('scan:' + source(req), 90);
+      await limit('scan:' + clientIp(req), 90);
       const { ticket } = await jsonBody(req);
-      const g = typeof ticket === 'string' && /^[\w-]{32}$/.test(ticket) && await store.get('scan:' + digest(ticket));
-      const p = valid(g) && await store.get('process:' + g.scope);
-      if (!online(p) || p.owner !== g.owner || p.key !== g.key) throw fail(410, '终端已离线或扫码凭据无效');
-      const resume = await session(req, res, g, scanRestoreToken(ticket));
-      audit('scan', g.owner, p.id);
+      if (typeof ticket !== 'string' || !/^[\w-]{32}$/.test(ticket)) throw fail(410, '终端已离线或扫码凭据无效');
+      const token = scanRestoreToken(ticket);
+      const ticketHash = digest(ticket), tokenHash = digest(token);
+      const g = await store.get('scan:' + ticketHash) ?? await store.get('legacy-scan:' + tokenHash);
+      const p = valid(g) && await store.findProcess(g, g.scope);
+      if (!canAccess(g, p) || !online(p) || (p.scanHash !== ticketHash && !matchesRestore(p, tokenHash))) throw fail(410, '终端已离线或扫码凭据无效');
+      const resume = await session(req, res, { key: p.key, scope: p.id }, token);
+      audit('scan', g.key, p.id);
       return json(res, { id: p.id, resume });
     }
     if (path === restorePath && req.method === 'POST') {
-      const saved = /^([a-f0-9]{64})\.([\w-]{43})$/.exec(cookiesOf(req).get(restoreName) || '');
-      const { target, resume } = await jsonBody(req);
-      const value = tabSessionValue(target, resume);
-      const remembered = saved && (target == null || target === saved[1]);
-      if (!value && !remembered) return json(res, { id: null });
-      await limit('restore:' + source(req), 90);
+      const saved = /^([a-f0-9]{64})\.([\w-]{43})$/.exec(cookiesOf(req).get(req.cookieNames.restore) || '');
+      const { target, source = target, resume } = await jsonBody(req);
+      const value = tabSessionValue(source, resume);
+      if (!value && !saved) return json(res, { id: null });
+      await limit('restore:' + clientIp(req), 90);
       // The tab can restore its existing revocable session, never mint a new one.
       if (value) {
-        const g = await store.session({ scope: target, hash: digest(value) });
-        if (valid(g) && g.scope === target) {
-          const p = await store.get('process:' + target);
-          if (valid(p) && p.owner === g.owner && p.key === g.key) {
+        const g = await store.session({ scope: source, hash: digest(value) });
+        if (valid(g) && g.scope === source) {
+          const p = await store.findProcess(g, source);
+          if (canAccess(g, p) && await canRestoreTo(p, target)) {
             if (!online(p)) throw fail(409, '设备已离线，正在等待重新连接。');
-            const ttl = Math.min(PERSISTENT_COOKIE_MAX_AGE, (cfg.keys.get(g.key).expires || Infinity) - now());
-            res.setHeader('Set-Cookie', cookie(cookieNames[1], value, ttl));
-            audit('scan-tab-restored', g.owner, target);
-            return json(res, { id: target, resume });
+            const ttl = Math.min(PERSISTENT_COOKIE_MAX_AGE, expiry(g.key) - now());
+            res.setHeader('Set-Cookie', cookie(req.cookieNames.scan, value, ttl));
+            audit('scan-tab-restored', g.key, source);
+            return json(res, { id: source, resume });
           }
         }
       }
-      if (!remembered) return json(res, { id: null });
+      if (!saved) return json(res, { id: null });
       const [, id, token] = saved;
-      const p = await store.get('process:' + id);
-      // A memory-only gateway may still be waiting for the original PTY to re-register.
-      if (!p) throw fail(409, '扫码终端暂不可用，重新连接后会自动恢复。');
-      if (!valid(p) || p.restoreHash !== digest(token)) return json(res, { id: null });
+      const hash = digest(token);
+      let p = await store.get('process:' + id);
+      if (!matchesRestore(p, hash)) {
+        const legacy = await store.get('legacy-scan:' + hash);
+        p = valid(legacy) && await store.findProcess(legacy, legacy.scope);
+        if (!canAccess(legacy, p) || !matchesRestore(p, hash) || !matchesProcess(p, id)) {
+          if (target != null && target !== id) return json(res, { id: null });
+          // An unverified cookie cannot distinguish another key's PTY from one still reconnecting.
+          throw fail(409, '扫码终端暂不可用，重新连接后会自动恢复。');
+        }
+      }
+      if (!valid(p) || !await canRestoreTo(p, target)) return json(res, { id: null });
       if (!online(p)) throw fail(409, '设备已离线，正在等待重新连接。');
-      const refreshed = await session(req, res, { owner: p.owner, key: p.key, scope: id }, token);
-      audit('scan-restored', p.owner, id);
-      return json(res, { id, resume: refreshed });
+      const refreshed = await session(req, res, { key: p.key, scope: p.id }, token);
+      audit('scan-restored', p.key, id);
+      return json(res, { id: p.id, resume: refreshed });
     }
     if (path === '/api/processes' && req.method === 'GET') {
-      const g = await principal(req, url.searchParams.get('target'));
+      const target = url.searchParams.get('target');
+      const g = await principal(req, target);
       if (!g) throw fail(401, '请登录网关');
-      const list = g.scope ? [await store.get('process:' + g.scope)] : await store.list(g.owner);
-      return json(res, { owner: g.owner, scope: g.scope || null, processes: list.filter(p => p && p.owner === g.owner && (!g.scope || g.key === p.key) && valid(p)).map(publicProcess) });
+      const rows = await store.list(g);
+      const requested = target && rows.find(p => matchesProcess(p, target));
+      const processes = rows.map(p => publicProcess(p === requested ? { ...p, id: target } : p));
+      const scope = matchesProcess(requested, g.scope) ? target : (g.scope ?? null);
+      return json(res, { identity: keyIdentity(g.key), scope, processes });
     }
     const match = processPath.exec(path);
     if (req.method === 'GET' && match && match[2] !== 'ws') {
@@ -239,31 +317,40 @@ export function createGateway(file, redisUrl = process.env.GATEWAY_REDIS_URL) {
     }
     throw fail(404, '找不到页面');
   }
-  let peerTLS, internal;
+  let peerTLS, internal, advertiseUrl;
   if (redisUrl) {
     const c = cfg.cluster;
-    if (!c || !validId(c.node_id) || !c.peers) throw Error('Redis 模式需要 cluster 节点、证书和 peers 配置');
-    for (const address of Object.values(c.peers)) {
-      const u = new URL(address);
-      if (u.protocol !== 'wss:' || u.origin !== address) throw Error('节点地址必须是 WSS 源');
+    if (!c?.ca || !c.cert || !c.key) throw Error('Redis 模式需要集群 CA、节点证书和私钥');
+    if (!validId(node)) throw Error('节点 ID 无效');
+    if (c.advertise_url !== undefined) advertiseUrl = peerOrigin(c.advertise_url);
+    if (c.peers !== undefined) {
+      if (!c.peers || typeof c.peers !== 'object' || Array.isArray(c.peers)) throw Error('peers 必须是节点地址映射');
+      for (const address of Object.values(c.peers)) peerOrigin(address);
     }
-    const pem = path => readFileSync(resolve(dirname(file), path));
-    peerTLS = { ca: pem(c.ca), cert: pem(c.cert), key: pem(c.key) };
-    internal = https.createServer({ ...peerTLS, requestCert: true, rejectUnauthorized: true }, (_req, res) => {
+    const pem = value => file ? readFileSync(resolve(dirname(file), value)) : value;
+    peerTLS = { ca: pem(c.ca), cert: pem(c.cert), key: pem(c.key), rejectUnauthorized: true };
+    internal = https.createServer({ ...peerTLS, requestCert: true }, (_req, res) => {
       res.writeHead(404); res.end();
     });
   }
+  const store = new Store(redisUrl, cfg.namespace || 'my-cc');
+  const ctx = { store, node, nodeInstance, agents, valid, audit, legacyName: key => cfg.legacyNames.get(key) };
   async function upgrade(req, socket, head, peerRequest) {
-    const url = new URL(req.url, initial.public_origin);
+    const url = new URL(req.url, 'http://localhost');
     await ready();
     if (!peerRequest && url.pathname === '/agent') {
       if (req.headers.origin) throw fail(403, '启动器连接无效');
       const personalKey = /^Bearer (.+)$/.exec(req.headers.authorization || '')?.[1];
       const g = credential(personalKey);
-      if (!g) { await limit('agent:' + source(req), 60); throw fail(401, '凭据无效'); }
+      if (!g) { await limit('agent:' + clientIp(req), 60); throw fail(401, '凭据无效'); }
       return wss.handleUpgrade(req, socket, head, ws => acceptAgent(ctx, ws, g, personalKey));
     }
-    if (!peerRequest) origin(req);
+    if (peerRequest) {
+      // Only the mTLS listener accepts the public cookie scheme selected by another node.
+      const scheme = req.headers['x-mcc-cookie-scheme'] ?? (cfg.public_origin?.startsWith('https://') ? 'https' : 'http');
+      if (scheme !== 'http' && scheme !== 'https') throw fail(400);
+      req.cookieNames = scheme === 'https' ? httpsCookies : httpCookies;
+    } else browserRequest(req, true);
     const match = processPath.exec(url.pathname);
     if (!match || match[2] !== 'ws') throw fail(404);
     const g = await principal(req, match[1]), p = await processFor(g, match[1]);
@@ -273,14 +360,26 @@ export function createGateway(file, redisUrl = process.env.GATEWAY_REDIS_URL) {
     const agent = agents.get(p.id);
     let peer, capture;
     const early = [];
-    if (p.node === node) {
-      if (agent?.generation !== p.generation || (peerRequest && url.searchParams.get('generation') !== p.generation)) throw fail(409);
+    const local = p.nodeInstance ? p.nodeInstance === nodeInstance : p.node === node;
+    if (local) {
+      if (!canAccess(agent?.grant, p) || agent.generation !== p.generation || (peerRequest && url.searchParams.get('generation') !== p.generation)) throw fail(409);
     } else {
-      const address = initial.cluster?.peers?.[p.node];
-      if (peerRequest || !address) throw fail(503);
-      const target = new URL(url.pathname, address);
+      if (peerRequest || !internal) throw fail(503);
+      let address;
+      if (p.nodeInstance) {
+        const entry = await store.get('node:' + p.nodeInstance);
+        if (entry?.id === p.node) address = entry.address;
+      } else {
+        // Only old gateways produce process records without an instance lease.
+        const peers = initial.cluster.peers;
+        if (peers && Object.hasOwn(peers, p.node)) address = peers[p.node];
+      }
+      if (!address) throw fail(503, '终端所在网关暂不可用');
+      const target = new URL('/p/' + p.id + '/ws', peerOrigin(address));
       target.search = new URLSearchParams({ lastSeq, generation: p.generation });
-      peer = new WebSocket(target, { ...peerTLS, headers: { Cookie: req.headers.cookie }, maxPayload: 128 * 1024, handshakeTimeout: 4000, perMessageDeflate: false });
+      const name = g.ref.name;
+      const headers = { Cookie: name + '=' + cookiesOf(req).get(name), 'X-Mcc-Cookie-Scheme': req.cookieNames === httpsCookies ? 'https' : 'http' };
+      peer = new WebSocket(target, { ...peerTLS, headers, maxPayload: 128 * 1024, handshakeTimeout: 4000, perMessageDeflate: false });
       peer.on('error', () => {});
       let earlyBytes = 0;
       capture = (data, binary) => {
@@ -325,59 +424,100 @@ export function createGateway(file, redisUrl = process.env.GATEWAY_REDIS_URL) {
       });
     });
   }
-  let checking = false;
-  const maintenance = setInterval(async () => {
-    if (checking) return;
-    checking = true;
+  let active = false, checking;
+  async function reconcile() {
     try {
-      const fresh = loadConfig(file);
-      if (fresh.revision < cfg.revision || (fresh.revision === cfg.revision && fresh.fingerprint !== cfg.fingerprint)) throw Error();
-      cfg = { ...initial, keys: fresh.keys, revision: fresh.revision, fingerprint: fresh.fingerprint };
+      if (file) {
+        const fresh = loadConfig(file);
+        if (fresh.revision < cfg.revision || (fresh.revision === cfg.revision && fresh.fingerprint !== cfg.fingerprint)) throw Error();
+        cfg = { ...initial, registration: fresh.registration, keys: fresh.keys, revision: fresh.revision,
+          fingerprint: fresh.fingerprint, legacyNames: fresh.legacyNames, legacyFingerprints: fresh.legacyFingerprints };
+      }
+      if (!await store.revision(cfg.revision, cfg.fingerprint, cfg.legacyFingerprints)) throw Error('凭据配置尚未同步');
+      await store.importDirectories();
+      if (internal) {
+        const address = advertiseUrl ?? listenerOrigin(internal, store.redis);
+        await store.set('node:' + nodeInstance, { id: node, address }, LEASE);
+      }
       authOK = true;
-      await ready();
       await Promise.all([...agents].map(async ([id, agent]) => {
         const record = await store.get('process:' + id);
-        if (!valid(agent.grant) || record?.generation !== agent.generation) agent.ws.terminate();
+        if (!canAccess(agent.grant, record) || record.generation !== agent.generation) agent.ws.terminate();
       }));
       await Promise.all([...browsers].map(async ([ws, b]) => {
-        const [grant, p] = await Promise.all([store.session(b.ref), store.get('process:' + b.id)]);
-        if (!valid(grant) || !valid(p) || !online(p) || p.generation !== b.generation ||
-          (grant.scope && (grant.scope !== p.id || grant.key !== p.key))) ws.terminate();
+        const [grant, p] = await Promise.all([browserGrant(b.ref), store.get('process:' + b.id)]);
+        if (!canAccess(grant, p) || grant.key !== b.key || !online(p) || p.generation !== b.generation) ws.terminate();
       }));
     } catch {
       authOK = false;
       for (const a of agents.values()) a.ws.terminate();
       for (const ws of browsers.keys()) ws.terminate();
-    } finally { checking = false; }
-  }, 5000).unref();
+    }
+  }
+  function maintain() {
+    if (active) checking ??= reconcile().finally(() => { checking = undefined; });
+    return checking;
+  }
+  const maintenance = setInterval(maintain, 5000).unref();
+  store.redis?.on('ready', maintain);
+  store.redis?.on('close', () => { authOK = false; });
   const listen = (listener, host, port) => new Promise((ok, no) => {
     listener.once('error', no);
     listener.listen(port, host, () => { listener.removeListener('error', no); ok(); });
   });
+  async function close() {
+    active = false;
+    clearInterval(maintenance);
+    store.redis?.off('ready', maintain);
+    for (const s of sockets) s.destroy();
+    await Promise.all([server, internal].filter(Boolean).map(s => new Promise(ok => s.close(ok))));
+    await checking;
+    // A lost Redis connection during shutdown leaves a bounded lease for Redis to expire.
+    if (store.redis?.status === 'ready') await store.take('node:' + nodeInstance).catch(() => {});
+    store.close();
+  }
   return {
-    async listen() {
-      if (internal) await listen(internal, cfg.cluster.host || '0.0.0.0', cfg.cluster.port || 8443);
-      await listen(server, cfg.host || '0.0.0.0', cfg.port ?? 8080);
-      return server.address();
+    async listen(port = cfg.port ?? 8080, clusterPort = cfg.cluster?.port || 8443) {
+      try {
+        if (internal) await listen(internal, cfg.cluster.host, clusterPort);
+        await listen(server, cfg.host || '0.0.0.0', port);
+        active = true;
+        if (store.redis?.status === 'ready') await maintain();
+        return server.address();
+      } catch (err) {
+        await close();
+        throw err;
+      }
     },
-    async close() {
-      clearInterval(maintenance);
-      for (const s of sockets) s.destroy();
-      await Promise.all([server, internal].filter(Boolean).map(s => new Promise(ok => s.close(ok))));
-      store.close();
-    },
+    close,
   };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const [flag, value] = process.argv.slice(2);
-  if (flag === '--issue-key' && validId(value)) {
+  const args = process.argv.slice(2);
+  const [flag, value] = args;
+  if (flag === '--issue-key' && (args.length === 1 || (args.length === 2 && value === '--env'))) {
     const key = secret();
-    console.log('personal_key = "' + key + '"\n\n[[credentials]]\nuser_id = "' + value + '"\nkey_id = "' + secret(8) + '"\nsha256 = "' + digest(key) + '"');
+    if (value === '--env') {
+      console.log('personal_key = "' + key + '"\nGATEWAY_CREDENTIALS=\'' + JSON.stringify([{ sha256: digest(key) }]) + '\'');
+    } else {
+      console.log('personal_key = "' + key + '"\n\n[[credentials]]\nsha256 = "' + digest(key) + '"');
+    }
   } else if (!flag || flag === '--config' && value) {
-    const app = createGateway(resolve(value || process.env.GATEWAY_CONFIG || '/etc/my-cc-gateway/server.toml'));
-    const addr = await app.listen();
-    console.info('my-cc gateway listening on ' + addr.address + ':' + addr.port);
-    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.close().then(() => process.exit(0)));
-  } else { console.error('node server.mjs [--config FILE | --issue-key USER]'); process.exitCode = 2; }
+    try {
+      const env = process.env;
+      const legacy = '/etc/my-cc-gateway/server.toml';
+      let file = value;
+      if (!file && env.GATEWAY_PUBLIC_ORIGIN === undefined && env.GATEWAY_CREDENTIALS === undefined && env.GATEWAY_REGISTRATION === undefined) {
+        file = env.GATEWAY_CONFIG || (existsSync(legacy) ? legacy : undefined);
+      }
+      const app = createGateway(file && resolve(file));
+      const addr = await app.listen();
+      console.info('my-cc gateway listening on ' + addr.address + ':' + addr.port);
+      for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.close().then(() => process.exit(0)));
+    } catch (err) {
+      console.error('网关启动失败：' + err.message);
+      process.exit(1);
+    }
+  } else { console.error('node server.mjs [--config FILE | --issue-key [--env]]'); process.exitCode = 2; }
 }

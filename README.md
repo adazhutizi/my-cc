@@ -53,23 +53,30 @@ my-cc --mode personal
 my-cc --mode enterprise --config gateway.toml
 ```
 
-个人模式启动本机 Web 服务。企业模式下，工作机主动连接网关，手机和浏览器通过网关访问终端。要让 `my-cc` 默认使用企业模式，将以下内容保存为客户端的 `gateway.toml`，其中地址和个人密钥由网关管理员提供。
+个人模式启动本机 Web 服务。要让工作机默认连接企业网关，先用自己的网关域名初始化一次，再启动终端。
+
+```sh
+my-cc --init gateway.example.com
+my-cc
+```
+
+`--init` 创建 `gateway.toml`，写入企业模式、网关地址和一把随机个人密钥，然后退出。裸域名默认使用 HTTPS，直连 HTTP 网关可写 `my-cc --init http://gateway.example.com:8080`。重复初始化同一网关会保留原密钥。如果已有其他配置，命令会提示文件位置，供你编辑。也可手动填写配置，在多台设备上使用同一把密钥。
 
 ```toml
 mode = "enterprise"
 gateway_url = "http://gateway.example.com:8080"
-personal_key = "<管理员签发的个人密钥>"
+personal_key = "<自己生成的随机密钥，32 至 512 个可打印 ASCII 字符>"
 ```
 
-Windows 默认读取 `%APPDATA%\my-cc\gateway.toml`。macOS 和 Linux 默认读取 `~/.config/my-cc/gateway.toml`，设置了 `XDG_CONFIG_HOME` 时使用该目录下的 `my-cc/gateway.toml`。`--config` 优先于环境变量 `MCC_CONFIG`，两者都可覆盖默认路径。
+macOS 和 Linux 上，`--init` 和后续启动默认使用 `~/.config/my-cc/gateway.toml`。如果 `XDG_CONFIG_HOME` 是绝对路径，则使用 `$XDG_CONFIG_HOME/my-cc/gateway.toml`。新建的配置目录和密钥文件仅当前用户可访问。Windows 默认使用 `%APPDATA%\my-cc\gateway.toml`。所有平台都可用 `--config` 或 `MCC_CONFIG` 指定文件，命令行优先。
 
 ### 手机扫码和会话切换
 
-- **打开和收藏。** 企业模式启动时，手机扫描本机终端显示的二维码即可进入该进程。浏览器保留完整的 `/#scan/…` 地址，可以直接收藏。只要原进程在线且密钥有效，即使浏览器丢失登录状态，重新打开书签也能进入。持有完整链接的人同样能操作该终端。
+- **打开和收藏。** 扫描二维码会先打开显示它的终端。持有完整扫码链接的人可以查看并操作同一把个人密钥下的所有在线终端。切换终端时地址栏保留原来的 `/#scan/…` 链接。只要原终端在线且密钥有效，打开收藏的链接就能重新进入。
 - **找回原链接。** 如果手机只剩旧的进程地址或网关登录页，输入启动该终端的个人密钥，点「找回扫码链接」。有多个在线终端时按提示选择。也可以在电脑上另开一个普通终端运行 `my-cc --qr`，再次显示原二维码。
-- **切换终端。** 用个人密钥登录网关首页，可以查看自己在各台设备上的进程。手机上的会话栏位于底部状态栏上方，按终端标题切换。弹出键盘或进入阅读模式时，会话栏自动隐藏。
+- **切换终端。** 扫码或用个人密钥登录后，手机都可以在底部状态栏上方按终端标题切换。点「我的进程」可按设备查看。弹出键盘或进入阅读模式时，会话栏自动隐藏。
 
-管理员可以用 Node.js 24+ 和 pnpm 运行网关，也可以使用仓库的 Dockerfile 部署单个 HTTP 网关容器。单实例把运行状态保存在内存中，多实例可接入 Redis。[企业网关运行指南](enterprise/README.md) · [Docker 部署](enterprise/README.md#docker)
+管理员可以用 Node.js 24+ 和 pnpm 运行网关，也可以直接启动一个 HTTP 网关容器。单实例零配置运行，按个人密钥隔离终端，运行状态保存在内存中。使用反向代理时，网关自动从转发头读取客户端 IP 和外部访问地址。多实例可接入 Redis。[企业网关运行指南](enterprise/README.md) · [Docker 部署](enterprise/README.md#docker)
 
 ## CLI 参数
 
@@ -79,6 +86,7 @@ Windows 默认读取 `%APPDATA%\my-cc\gateway.toml`。macOS 和 Linux 默认读�
 | `args...` | 无 | 命令参数（`--` 后传入） |
 | `--mode` | 配置中的 `mode`，缺省为 `personal` | 本次使用 `personal` 或 `enterprise` |
 | `--config` | `MCC_CONFIG` 或用户配置目录下的 `my-cc/gateway.toml` | 客户端配置文件路径 |
+| `--init <网关地址>` | 关闭 | 创建企业配置和个人密钥，可与 `--config` 一起使用 |
 | `--qr` | 关闭 | 显示已在线企业终端的二维码，可与 `--config` 一起使用 |
 | `--port` | `8080` | 个人模式的 Web 服务端口 |
 | `--token` | 无 | 个人模式的 WebSocket 连接认证 token |

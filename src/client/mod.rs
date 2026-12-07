@@ -5,7 +5,7 @@ mod relay;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args;
 
 use crate::server::run_server;
@@ -15,6 +15,9 @@ use config::{Launch, Mode};
 
 #[derive(Args)]
 pub struct ClientOptions {
+    /// 初始化企业配置并生成个人密钥，省略协议时使用 HTTPS
+    #[arg(long, value_name = "GATEWAY", conflicts_with_all = ["qr", "mode", "port", "token", "command"])]
+    init: Option<String>,
     /// 在独立终端查看已运行的企业会话二维码
     #[arg(long, conflicts_with_all = ["mode", "port", "token", "command"])]
     qr: bool,
@@ -35,6 +38,12 @@ pub struct ClientOptions {
 impl ClientOptions {
     pub fn run(self, command: Option<String>, args: Vec<String>) -> Result<()> {
         let config_path = self.config.or_else(config::config_path);
+        if let Some(address) = self.init {
+            let path = config_path.context("无法确定配置路径，请使用 --config 指定文件")?;
+            config::initialize(&path, &address)?;
+            println!("企业配置已就绪，保存在 {}", path.display());
+            return Ok(());
+        }
         if self.qr {
             let path = config_path.ok_or_else(|| anyhow::anyhow!("缺少网关配置"))?;
             return qr::show(&config::Gateway::reload(&path)?);

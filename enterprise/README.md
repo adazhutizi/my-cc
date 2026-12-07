@@ -6,30 +6,21 @@
 
 ## 启动网关
 
-在仓库根目录执行以下命令。首次安装 pnpm 后检查 `pnpm --version`，项目锁定的版本见 [package.json](gateway/package.json)。
+单实例默认监听 `0.0.0.0:8080`，使用内存，直接启动即可。每把个人密钥对应一个用户，任何能访问网关的人都可以用自己的密钥注册终端。多台设备使用同一把密钥就会出现在同一份进程目录中。扫码和密钥登录都按个人密钥隔离目录和终端。
+
+从源码运行时，在仓库根目录执行以下命令。Docker 部署见[容器示例](#docker)。
 
 ```sh
 pnpm --dir enterprise/gateway install --frozen-lockfile
 pnpm --dir enterprise/gateway run build
-node enterprise/gateway/server.mjs --issue-key alice
+node enterprise/gateway/server.mjs
 ```
 
-将生成的 `personal_key` 交给 Alice。把同一份输出的 `[[credentials]]`、`user_id`、`key_id`、`sha256` 四行追加到管理员的 `server.toml`。文件开头的服务配置如下。
+反向代理部署自动读取转发头。网关从 `X-Forwarded-For`（XFF）首项读取客户端 IP，缺失或无效时依次使用 `X-Real-IP` 和 TCP 对端地址。登录和扫码按得到的客户端 IP 限流。
 
-```toml
-public_origin = "http://gateway.example.com:8080"
-host = "0.0.0.0"
-port = 8080
-revision = 1
-```
+外部入口取自 `X-Forwarded-Proto`、`X-Forwarded-Host` 和可选的 `X-Forwarded-Port`。直连时使用连接协议和 `Host`。入口代理应覆盖来自公网的转发头，并在 HTTP 和 WebSocket 上传递一致的外部协议、主机和端口。网关按该入口校验浏览器来源，为 HTTPS 会话设置安全 Cookie。
 
-```sh
-node enterprise/gateway/server.mjs --config /path/to/server.toml
-```
-
-网关提供 HTTP 和 WebSocket。`public_origin` 填写手机或电脑实际访问的地址，包含协议和非默认端口。如果前面已有 HTTPS 入口，将 `public_origin` 设为该入口的 HTTPS 地址，并将 HTTP 请求和 WebSocket Upgrade 转发到网关。登录来源按照实际 TCP 对端限速。若代理会覆盖 `X-Real-IP`，可把该代理的 TCP 地址加入顶层 `trusted_proxies` 数组。
-
-默认所有运行状态都保存在内存中。修改凭据时递增 `revision` 并原子替换配置文件，各节点每 5 秒重新读取凭据。可以在单条凭据中设置整数 `expires_at`（Unix 秒）。删除凭据可终止相关启动器和浏览器连接。
+允许哪些来源连接网关由部署层控制，原有部署可移除 `GATEWAY_TRUSTED_PROXIES`。需要固定单一入口时可设置 `GATEWAY_PUBLIC_ORIGIN`，例如 `https://terminal.example.com`。
 
 ## 启动工作终端
 
@@ -39,13 +30,24 @@ node enterprise/gateway/server.mjs --config /path/to/server.toml
 cargo install --locked --path .
 ```
 
-将以下内容保存到 Windows 的 `%APPDATA%\my-cc\gateway.toml` 或 macOS/Linux 的 `~/.config/my-cc/gateway.toml`，并限制文件只允许当前账户读取。macOS/Linux 优先使用 `XDG_CONFIG_HOME`。`my-cc` 优先读取 `--config FILE` 指定的路径，其次是 `MCC_CONFIG`，最后是系统默认路径。
+在工作机上用网关域名初始化一次即可生成企业配置和个人密钥。随后运行 `my-cc`，终端会自动注册到该网关。
+
+```sh
+my-cc --init gateway.example.com
+my-cc
+```
+
+裸域名默认使用 HTTPS。直连 HTTP 容器时写完整地址，例如 `my-cc --init http://gateway.example.com:8080`。重复初始化同一网关会复用已有密钥。要在多台工作机上共享身份，可以复制自己的配置或手动填写同一把密钥。
+
+初始化和启动使用相同的路径优先级，依次为 `--config FILE`、`MCC_CONFIG`、系统默认路径。Windows 默认使用 `%APPDATA%\my-cc\gateway.toml`。macOS 和 Linux 默认使用 `~/.config/my-cc/gateway.toml`。如果 `XDG_CONFIG_HOME` 是绝对路径，则使用 `$XDG_CONFIG_HOME/my-cc/gateway.toml`。在这两个系统上，`--init` 创建的目录和密钥文件仅当前用户可访问。
 
 ```toml
 mode = "enterprise"
 gateway_url = "http://gateway.example.com:8080"
-personal_key = "<管理员签发的个人密钥>"
+personal_key = "<自己生成的随机密钥>"
 ```
+
+每人自行生成并保存一把 32 至 512 个可打印 ASCII 字符的个人密钥，首尾不要留空格。例如，可在本地运行 `node -p "require('node:crypto').randomBytes(32).toString('base64url')"`。在自己的多台电脑上配置同一把密钥，手机登录后就能看到这些电脑上的终端。网关地址填手机和工作机都能访问的入口，启动二维码也使用这个地址。
 
 ```sh
 my-cc
@@ -59,46 +61,50 @@ my-cc --mode enterprise --config gateway.toml
 
 ## 在手机上打开或找回终端
 
-启动时，`my-cc` 最多等待一秒获取扫码链接，并在本机终端显示一次二维码。启动时未取得链接会直接进入本地终端，随后在后台静默连接。进程上线后可从网关首页进入。同一终端使用同一把个人密钥时，二维码固定，可在多台手机上重复扫描。网关重启或网络中断后，终端重新上线即可继续使用原码。终端退出或个人密钥被撤销后，原码失效。扫码只打开对应终端，用个人密钥登录网关首页可查看自己的所有终端。
+启动时，`my-cc` 最多等待一秒获取扫码链接，并在本机终端显示一次二维码。启动时未取得链接会直接进入本地终端，随后在后台静默连接。进程上线后可从网关首页进入。同一终端使用同一把个人密钥时，二维码固定，可在多台手机上重复扫描。网关重启或网络中断后，终端重新上线即可继续使用原码。终端退出或个人密钥被撤销后，原码失效。
 
-手机扫码后，地址栏保留完整的 `/#scan/…` 链接，可以直接收藏。只要原终端在线、个人密钥有效，即使浏览器清除了站点数据，重新打开这个书签也会进入同一终端。持有完整链接的人也能进入这个终端。
+手机扫码后先进入显示二维码的终端，点底部会话栏可以切换到同一密钥下的其他在线终端。切换时地址栏保留完整的 `/#scan/…` 链接，可以直接收藏。只要原终端在线、个人密钥有效，即使浏览器清除了站点数据，重新打开书签也能进入。持有完整链接的人同样能操作这把密钥下的所有在线终端。
+
+在网关首页输入个人密钥登录，有效期从登录时起算 24 小时。如果密钥本身更早到期，会话随之到期。扫码登录由入口终端的心跳续期，手机锁屏期间也可以续期。
+
+手机解锁或切回浏览器时，页面会自动检查登录状态。扫码进入后，切换终端仍保留原扫码地址，旧凭据失效时会用这个地址重新登录并回到所选终端。密钥登录的页面在短暂收到未登录响应时会保留当前视图并自动重试，无需手动刷新。
 
 如果手机上只剩旧的进程网址或网关登录页，输入启动该终端的个人密钥，点「找回扫码链接」。网关会打开原二维码里的地址。从首页找回时，若这把密钥有多个在线终端，先选择一个。也可以在电脑上另开普通终端运行 `my-cc --qr`，显示已运行进程的原二维码。指定配置文件时使用 `my-cc --config <文件> --qr`。
 
 ## Docker
 
-下面以宿主机局域网地址 `192.168.1.20` 为例，将其 `8717` 端口映射到容器的 `8080`。在 `server.toml` 中设置 `host = "0.0.0.0"`、`port = 8080`。将 `public_origin` 和客户端的 `gateway_url` 都设为 `http://192.168.1.20:8717`。部署时替换为自己的局域网地址。
+容器内的 HTTP 和 WebSocket 共用 `8080/tcp`。对外端口用 Docker 的 `-p` 指定。例如，对外使用 `8717` 时，直接运行以下命令。
 
 ```sh
-docker build -f deploy/gateway/Dockerfile -t my-cc-gateway:local .
-docker run -d --name my-cc-gateway --read-only -p 192.168.1.20:8717:8080 \
-  --mount type=bind,src=/absolute/path/server.toml,dst=/etc/my-cc-gateway/server.toml,readonly \
-  my-cc-gateway:local
+IMAGE=swr.cn-south-1.myhuaweicloud.com/anjoyfood/my-cc-gateway:latest
+docker pull "$IMAGE"
+docker run -d --name my-cc-gateway --read-only -p 8717:8080 "$IMAGE"
 ```
 
-配置文件需对容器用户 `node`（UID 1000）可读。
+**密钥名单。** 默认允许自助注册。已使用 `GATEWAY_CREDENTIALS` 限制接入的部署，名单中每项只需 `sha256`，可选 `expires_at`。运行 `node enterprise/gateway/server.mjs --issue-key --env` 可在本地生成随机个人密钥及其名单配置。已有名单可用 `GATEWAY_REGISTRATION=open` 同时允许自助注册。
+
+**旧链接。** 旧配置可直接升级。网关从旧配置或 Redis 中仍保留的进程记录识别历史终端网址和二维码。对于已清空状态的纯内存网关，如果同时移除了原名单中的名称，可在终端重新上线后从手机打开网关首页，用原密钥点「找回扫码链接」。自助注册终端的地址保持稳定。
+
+从源码构建镜像可运行 `docker build -f deploy/gateway/Dockerfile -t my-cc-gateway:local .`。
 
 ## Redis 多实例
 
-设置 `GATEWAY_REDIS_URL` 为受控 Redis 6.2+ 的连接地址。可使用 `rediss://`。需要纯内存 Redis 时关闭 RDB 和 AOF。每个实例配置相同的公开入口、命名空间、凭据和修订号，并配置各自的节点 ID、内部监听地址与证书。
+各实例连接同一 Redis，使用相同的注册策略和集群 CA。每个网关启动后会把自己的内部 WSS 地址登记到 Redis，每 5 秒续租，正常退出时删除记录。异常退出后，记录自最后一次续租起最多保留 45 秒。添加实例无需更新其他节点。
 
-```toml
-# 顶层配置，放在 [[credentials]] 或 [cluster] 前
-namespace = "company-mcc"
+网关通过 Redis 查询终端所在实例的地址，再用双向 TLS WebSocket 直连，容器内使用 `8443/tcp`。默认登记集群监听的 IP 和端口，监听所有接口时取连接 Redis 所用的本机 IP。各节点需要能访问登记的地址，节点证书的 SAN 需要覆盖该 IP 或 DNS 名。如果 Redis 走回环接口而网关分布在不同主机，或部署使用端口映射、专用网卡或证书域名，可通过 `GATEWAY_ADVERTISE_URL` 指定本节点供其他网关连接的地址。
 
-[cluster]
-node_id = "node-a"
-host = "0.0.0.0"
-port = 8443
-ca = "cluster-ca.pem"
-cert = "node-a.pem"
-key = "node-a.key"
+| 环境变量 | 用途 |
+| --- | --- |
+| `GATEWAY_REDIS_URL` | 共享 Redis 6.2+ 的 `redis://` 或 `rediss://` 地址。纯内存 Redis 可关闭 RDB 和 AOF。 |
+| `GATEWAY_CLUSTER_CA`、`GATEWAY_CLUSTER_CERT`、`GATEWAY_CLUSTER_KEY` | 集群 CA、本节点证书和私钥的 PEM 内容。节点证书需支持 TLS 服务端和客户端认证。 |
+| `GATEWAY_ADVERTISE_URL` | 可选，本节点供其他网关直连的 WSS 地址，例如 `wss://node-a.internal:9443`。 |
+| `GATEWAY_NODE_ID` | 可选，节点名称。默认自动生成实例标识。 |
+| `GATEWAY_NAMESPACE` | 可选，同一组网关使用相同 Redis 命名空间，默认 `my-cc`。 |
+| `GATEWAY_REVISION` | 注册策略和旧版凭据清单的修订号，初始默认 `1`。切换策略或更改清单时递增，并在各节点部署同一修订。 |
 
-[cluster.peers]
-node-b = "wss://node-b.internal:8443"
-```
+滚动升级时，保留原 `GATEWAY_NODE_ID` 和 `GATEWAY_PEERS`，以便仍在运行的旧版网关和新版相互连接。全部升级后可移除节点清单。旧 TOML 部署可用 `[cluster]` 下的 `advertise_url` 指定本节点地址。
 
-节点 B 使用自己的 ID 和证书，并把 A 写入其 peers。每个节点证书由专用集群 CA 签发，可用于 TLS 服务端和客户端认证，SAN 与 peers 中的主机名相符。证书路径相对于 `server.toml`。Redis 保存会话、扫码凭据摘要到进程的索引、进程归属、租约和限速记录。跨节点终端流直接走内部双向 TLS WebSocket。
+已有 Redis 名单部署沿用原配置首次升级时，网关会自动转换策略指纹并按密钥重建进程目录。如果首次升级时已经删改旧名称，请递增现有 `GATEWAY_REVISION` 以发布这份名单。新网关就绪后将流量切到新版，使用旧名单指纹的实例会对受保护请求返回 503。默认自助注册部署可正常滚动升级。
 
 ## 验证
 

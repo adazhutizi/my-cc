@@ -122,7 +122,7 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
   const key = secret(), config = join(dir, "server.toml");
   await writeFile(config, [
     'host="127.0.0.1"', 'port=' + port, 'public_origin="' + origin + '"', 'revision=1',
-    '[[credentials]]', 'user_id="tester"', 'key_id="keyboard"', 'sha256="' + digest(key) + '"',
+    '[[credentials]]', 'sha256="' + digest(key) + '"',
   ].join("\n"));
   const gateway = createGateway(config, ""), agents = [];
   t.after(async () => {
@@ -342,6 +342,8 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
   await t.test("同一手机页签从后台恢复和重新载入时，即使两个 Cookie 都丢失也能连回原终端", async () => {
     const phone = await browser.newContext({ ...devices["iPhone 13"] });
     try {
+      // A previously signed-in phone can wake with only its QR grant left.
+      assert.equal((await phone.request.post(origin + "/api/session", { headers: { Origin: origin }, data: { key } })).status(), 200);
       const tab = await phone.newPage();
       await tab.goto(shell.scanUrl);
       const terminal = tab.frameLocator("iframe");
@@ -368,22 +370,22 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
       await expect(tab.locator("#login-view")).toBeHidden();
       await expect(tab).toHaveURL(shell.scanUrl);
       assert.deepEqual((await phone.cookies()).map(c => c.name), ["mcc-scan"]);
-      assert.equal((await phone.request.get(editor.url + "terminal")).status(), 404);
+      assert.equal((await phone.request.get(editor.url + "terminal")).status(), 200);
       // Old bookmarks containing just the process path can still use the same tab's grant.
       await phone.clearCookies();
       await tab.goto(shell.url);
       await terminal.locator("#status-dot.connected").waitFor();
       await expect(tab).toHaveURL(shell.url);
-      await expect(tab.locator("#session-strip a")).toHaveCount(1);
+      await expect(tab.locator("#session-strip a")).toHaveCount(2);
       // A newly created browsing session has no sessionStorage, even when the origin's data survives.
       const state = await phone.storageState();
       const restarted = await browser.newContext({ storageState: { ...state, cookies: [] } });
       try {
         const cold = await restarted.newPage();
-        await cold.goto(shell.url);
+        await cold.goto(editor.url);
         await cold.frameLocator("iframe").locator("#status-dot.connected").waitFor();
-        await expect(cold).toHaveURL(shell.url);
-        await expect(cold.locator("#session-strip a")).toHaveCount(1);
+        await expect(cold).toHaveURL(editor.url);
+        await expect(cold.locator("#session-strip a")).toHaveCount(2);
       } finally { await restarted.close(); }
       await tab.locator(".workbench-back").click();
       await phone.clearCookies();
@@ -429,7 +431,7 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
       await restored.goto(shell.url);
       await restored.frameLocator("iframe").locator("#status-dot.connected").waitFor();
       await expect(restored).toHaveURL(shell.url);
-      await expect(restored.locator("#session-strip a")).toHaveCount(1);
+      await expect(restored.locator("#session-strip a")).toHaveCount(2);
       await restored.locator(".workbench-back").click();
       await restored.locator("#logout").click();
       await expect(restored.locator("#login-view")).toBeVisible();
@@ -459,12 +461,16 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
       });
       await phone.request.delete(origin + "/api/session", { headers: { Origin: origin } });
       await phone.clearCookies();
-      const renewed = tab.waitForResponse(r => r.url().endsWith("/api/scan/redeem") && r.ok());
+      // A stale restoration cookie can keep failing even though the QR itself is still valid.
+      await tab.route("**/api/scan/restore", route => route.fulfill({ status: 409, json: { error: "旧会话暂不可用" } }));
+      shell.disconnectViewer();
+      const renewed = tab.waitForResponse(r => r.url().endsWith("/api/scan/redeem") && r.ok(), { timeout: 5000 });
       await tab.evaluate(() => {
         sessionStorage.clear(); localStorage.clear(); delete document.hidden;
         document.dispatchEvent(new Event("visibilitychange"));
       });
       await renewed;
+      await tab.unroute("**/api/scan/restore");
       await terminal.contentFrame().locator("#status-dot.connected").waitFor();
       assert.equal(await firstFrame.evaluate(f => f === document.querySelector("iframe")), true);
       await expect(tab).toHaveURL(shell.scanUrl);
@@ -481,12 +487,147 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
       await tab.goto(editor.scanUrl);
       await tab.frameLocator('iframe[data-process-id="' + editor.id + '"]:not([inert])').locator("#status-dot.connected").waitFor();
       await expect(tab).toHaveURL(editor.scanUrl);
-      await expect(tab.locator("#session-strip a")).toHaveCount(1);
+      await expect(tab.locator("#session-strip a")).toHaveCount(2);
+      await tab.locator('#session-strip a[data-process-id="' + shell.id + '"]').click();
+      const switched = tab.frameLocator('iframe[data-process-id="' + shell.id + '"]:not([inert])');
+      await switched.locator("#status-dot.connected").waitFor();
+      await expect(tab).toHaveURL(editor.scanUrl);
+      await phone.clearCookies();
+      await tab.evaluate(() => { sessionStorage.clear(); localStorage.clear(); });
+      await tab.reload();
+      await switched.locator("#status-dot.connected").waitFor();
+      await expect(tab).toHaveURL(editor.scanUrl);
+      await tab.goBack();
+      await tab.frameLocator('iframe[data-process-id="' + editor.id + '"]:not([inert])').locator("#status-dot.connected").waitFor();
       await tab.locator(".workbench-back").click();
       await tab.locator("#logout").click();
       await expect(tab.locator("#login-view")).toBeVisible();
       await expect(tab).toHaveURL(origin + "/");
     } finally { await phone.close(); }
+  });
+
+  await t.test("手机挂起一夜后，旧凭据恢复请求无响应也能自动连回当前终端", async () => {
+    const phone = await browser.newContext({ ...devices["iPhone 13"] });
+    try {
+      const tab = await phone.newPage();
+      await tab.clock.install();
+      await tab.goto(shell.scanUrl);
+      await tab.locator('#session-strip a[data-process-id="' + editor.id + '"]').click();
+      const terminal = tab.frameLocator('iframe[data-process-id="' + editor.id + '"]:not([inert])');
+      await terminal.locator("#status-dot.connected").waitFor();
+      await tab.evaluate(() => {
+        window.originalFrame = document.querySelector("iframe:not([inert])");
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await tab.clock.fastForward(10 * 3600 * 1000);
+      await phone.clearCookies();
+      editor.disconnectViewer();
+      const pending = tab.waitForRequest(req => req.url().endsWith("/api/scan/restore"));
+      await tab.route("**/api/scan/restore", () => {});
+      await tab.evaluate(() => {
+        delete document.hidden;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await pending;
+      const renewed = tab.waitForResponse(res => res.url().endsWith("/api/scan/redeem") && res.ok(), { timeout: 5000 });
+      await tab.clock.fastForward(16000);
+      await renewed;
+      await terminal.locator("#status-dot.connected").waitFor({ timeout: 8000 });
+      assert.ok(await tab.evaluate(() => window.originalFrame === document.querySelector("iframe:not([inert])")));
+      await expect(tab.locator("#login-view")).toBeHidden();
+      await expect(tab).toHaveURL(shell.scanUrl);
+    } finally { await phone.close(); }
+  });
+
+  await t.test("切后台一分钟后连续收到 401，已登录的目录和终端保留原页直到凭据恢复", async () => {
+    for (const url of [shell.url, origin + "/"]) {
+      const phone = await browser.newContext({ ...devices["iPhone 13"] });
+      try {
+        const login = await phone.request.post(origin + "/api/session", { headers: { Origin: origin }, data: { key } });
+        assert.equal(login.status(), 200);
+        const cookies = await phone.cookies();
+        const tab = await phone.newPage();
+        await tab.clock.install();
+        await tab.goto(url);
+        const view = tab.locator(url === shell.url ? "#terminal-view" : "#list-view");
+        await expect(view).toBeVisible();
+        if (url === shell.url) await tab.frameLocator("iframe").locator("#status-dot.connected").waitFor();
+        await tab.evaluate(() => {
+          window.originalFrame = document.querySelector("iframe");
+          Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await phone.clearCookies();
+        await tab.clock.fastForward(60000);
+        async function response(path, status) {
+          const res = await tab.waitForResponse(r => new URL(r.url()).pathname === path && r.status() === status, { timeout: 5000 });
+          await res.finished();
+          // Let the page process the response body before advancing to the next poll.
+          await tab.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+        }
+        await tab.route("**/api/processes*", route => route.fulfill({ status: 503, json: { error: "网关暂不可用" } }), { times: 1 });
+        const wake = response("/api/processes", 503);
+        await tab.evaluate(() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await wake;
+        assert.ok(await view.isVisible());
+        for (let i = 0; i < 3; i++) {
+          const checked = response("/api/scan/restore", 200);
+          await tab.clock.fastForward(5000);
+          await checked;
+          assert.ok(await view.isVisible(), "连续鉴权失败时应保留之前打开的页面");
+        }
+        await phone.addCookies(cookies);
+        const recovered = response("/api/processes", 200);
+        await tab.clock.fastForward(5000);
+        await recovered;
+        await expect(view).toBeVisible();
+        await expect(tab).toHaveURL(url);
+        assert.ok(await tab.evaluate(() => window.originalFrame === document.querySelector("iframe")));
+
+        // A server-side logout also invalidates any previously issued copy of the cookie.
+        const logout = await phone.request.delete(origin + "/api/session", { headers: { Origin: origin } });
+        assert.ok(logout.ok());
+        await phone.addCookies(cookies);
+        const denied = response("/api/scan/restore", 200);
+        await tab.clock.fastForward(5000);
+        await denied;
+        await tab.clock.fastForward(35000);
+        await expect(tab.locator("#login-view")).toBeVisible();
+        await expect(tab.locator("iframe")).toHaveCount(0);
+      } finally { await phone.close(); }
+    }
+  });
+
+  await t.test("旧进程页自动离开暂时的登录表单，慢请求也能完成恢复", async () => {
+    const phone = await browser.newContext({ ...devices["iPhone 13"] });
+    const slow = Promise.withResolvers();
+    try {
+      const login = await phone.request.post(origin + "/api/session", { headers: { Origin: origin }, data: { key } });
+      assert.equal(login.status(), 200);
+      const tab = await phone.newPage();
+      await tab.clock.install();
+      let requests = 0;
+      await tab.route("**/api/processes?target=*", async route => {
+        requests++;
+        if (requests === 1) return route.fulfill({ status: 401, contentType: "text/html", body: "Unauthorized" });
+        await slow.promise;
+        await route.continue();
+      });
+      await tab.goto(shell.url);
+      await expect(tab.locator("#login-view")).toBeVisible();
+      await tab.clock.fastForward(5000);
+      await expect.poll(() => requests).toBe(2);
+      await tab.clock.fastForward(5500);
+      slow.resolve();
+      await tab.frameLocator("iframe").locator("#status-dot.connected").waitFor({ timeout: 5000 });
+      assert.equal(requests, 2);
+      await expect(tab).toHaveURL(shell.url);
+      await expect(tab.locator("#login-view")).toBeHidden();
+    } finally { slow.resolve(); await phone.close(); }
   });
 
   await t.test("只有旧进程地址或网关首页时，在手机找回同一个扫码链接", async () => {

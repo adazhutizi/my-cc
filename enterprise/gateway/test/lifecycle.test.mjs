@@ -29,11 +29,16 @@ test('固定扫码链接随终端续租，旧连接清理不影响新连接', as
   t.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const store = new Store();
   t.after(() => store.close());
-  const old = {id:'one', owner:'employee', key:'key', scanHash:'x', generation:'old', lease:Date.now() + LEASE * 1000};
+  const old = {id:'one', key:'key', scanHash:'x', generation:'old', lease:Date.now() + LEASE * 1000};
   const replacement = {...old,generation:'new'};
   await store.process(old);
+  const foreign = { ...old, key: 'other-key' };
+  assert.equal(await store.process(foreign), false);
+  assert.equal(await store.process(foreign, { expect: old.generation, remove: true }), false);
+  assert.equal(await store.findProcess(foreign, old.id), null);
+  assert.deepEqual(await store.list(foreign), []);
   await store.process(replacement);
-  const grant = {owner:'employee', key:'key', scope:'one'};
+  const grant = {key:'key', scope:'one'};
   for (let i = 0; i < 12; i++) {
     t.mock.timers.tick(15000);
     replacement.lease = Date.now() + LEASE * 1000;
@@ -42,7 +47,7 @@ test('固定扫码链接随终端续租，旧连接清理不影响新连接', as
   }
   assert.equal(await store.process(old, {expect:'old',remove:true}), false);
   assert.deepEqual(await store.get('scan:x'), grant);
-  assert.deepEqual(await store.list('employee'), [replacement]);
+  assert.deepEqual(await store.list(grant), [replacement]);
   t.mock.timers.tick(LEASE * 1000);
   assert.equal(await store.get('scan:x'), null);
 });
@@ -51,8 +56,8 @@ test('手机在后台数天仍可用原扫码会话，退出和 PTY 清理各自
   t.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const store = new Store();
   t.after(() => store.close());
-  const p = { id: 'one', owner: 'employee', key: 'key', generation: 'first', lease: 46000 };
-  const grant = { owner: p.owner, key: p.key, scope: p.id };
+  const p = { id: 'one', key: 'key', generation: 'first', lease: 46000 };
+  const grant = { key: p.key, scope: p.id };
   const phone = { scope: p.id, hash: 'phone' }, other = { scope: p.id, hash: 'other' };
   await store.process(p);
   assert.ok(await store.addScanSession(grant, phone.hash));

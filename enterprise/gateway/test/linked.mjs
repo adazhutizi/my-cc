@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline';
 import { runInNewContext } from 'node:vm';
 import { WebSocket } from 'ws';
 import { createGateway } from '../server.mjs';
-import { digest, secret } from '../config.mjs';
+import { secret } from '../config.mjs';
 
 function loadTerminal(page) {
   // Use the shipped xterm parser and buffer. Cursor checks do not need a canvas.
@@ -51,10 +51,10 @@ if (process.argv[2] === '--shell') {
   await once(listener, 'listening');
   const port = listener.address().port, origin = 'http://127.0.0.1:' + port;
   await new Promise(ok => listener.close(ok));
-  const key = secret(), cfg = join(dir, 'server.toml'), agent = join(dir, 'gateway.toml');
-  await writeFile(cfg, `revision=1\npublic_origin="${origin}"\nhost="127.0.0.1"\nport=${port}\n[[credentials]]\nuser_id="tester"\nkey_id="test"\nsha256="${digest(key)}"`);
+  const key = secret(), agent = join(dir, 'gateway.toml');
+  const env = { GATEWAY_HOST: '127.0.0.1' };
   await writeFile(agent, `mode="enterprise"\ngateway_url="${origin}"\npersonal_key="${key}"`);
-  let gateway = createGateway(cfg, '');
+  let gateway = createGateway(undefined, '', env);
   let socket;
   const sleep = ms => new Promise(ok => setTimeout(ok, ms));
   const post = (path, data) => fetch(origin + path, { method:'POST', headers:{ Origin:origin, 'Content-Type':'application/json', Connection:'close' }, body:JSON.stringify(data) });
@@ -67,9 +67,11 @@ if (process.argv[2] === '--shell') {
       console.log(agent);
       assert.equal((await commands.next()).value, 'local-ready');
     }
-    await gateway.listen();
+    await gateway.listen(port);
     if (!lateGateway) console.log(agent);
-    const login = await post('/api/session', { key });
+    let login = await post('/api/session', { key });
+    while (login.status === 401) { await sleep(250); login = await post('/api/session', { key }); }
+    assert.equal(login.status, 200);
     const ownerCookie = login.headers.getSetCookie()[0].split(';')[0];
     let registered;
     while (!(registered = (await processes(ownerCookie)).find(p => p.online))) await sleep(25);
@@ -119,8 +121,8 @@ if (process.argv[2] === '--shell') {
     assert.deepEqual(await positionIn(first, 'confirmed:ONE'), firstReply, 'live input echo is offset');
     while (!(await processes(cookie)).some(p => p.title === 'MCC title')) await sleep(50);
     await gateway.close();
-    gateway = createGateway(cfg, '');
-    await gateway.listen();
+    gateway = createGateway(undefined, '', env);
+    await gateway.listen(port);
     const restore = () => fetch(origin + '/api/scan/restore', { method: 'POST', headers: {
       Origin: origin, 'Content-Type': 'application/json', Cookie: saved,
     }, body: JSON.stringify({ target: id }) });

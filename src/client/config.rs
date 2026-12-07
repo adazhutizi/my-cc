@@ -1,12 +1,15 @@
 use std::{
     env, fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use clap::ValueEnum;
+use rand::{rngs::OsRng, TryRngCore};
 use serde::Deserialize;
+use tempfile::NamedTempFile;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use url::Url;
 
@@ -36,7 +39,12 @@ pub(super) fn config_path() -> Option<PathBuf> {
     #[cfg(unix)]
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|d| PathBuf::from(d).join(".config")));
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::home_dir()
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".config"))
+        });
     base.map(|dir| dir.join("my-cc").join("gateway.toml"))
 }
 
@@ -50,6 +58,85 @@ fn read_config(path: &Path) -> Result<Option<toml::Table>> {
     let table = toml::from_str(&text)
         .map_err(|_| anyhow!("配置文件 {} 的 TOML 格式无效", path.display()))?;
     Ok(Some(table))
+}
+
+fn gateway_origin(address: &str) -> Result<Url> {
+    let origin = Url::parse(address).map_err(|_| anyhow!("gateway_url 格式无效"))?;
+    ensure!(
+        origin.username().is_empty()
+            && origin.password().is_none()
+            && origin.query().is_none()
+            && origin.fragment().is_none()
+            && origin.path() == "/"
+            && matches!(origin.scheme(), "http" | "https"),
+        "网关地址必须是 HTTP 或 HTTPS 源"
+    );
+    Ok(origin)
+}
+
+fn already_initialized(path: &Path, origin: &Url) -> Result<bool> {
+    let Some(table) = read_config(path)? else {
+        return Ok(false);
+    };
+    ensure!(
+        table.get("mode").and_then(|v| v.as_str()) == Some("enterprise")
+            && Gateway::from_table(table).is_ok_and(|gateway| gateway.origin == *origin),
+        "配置文件 {} 已存在，如需更改请编辑该文件",
+        path.display()
+    );
+    Ok(true)
+}
+
+pub(super) fn initialize(path: &Path, address: &str) -> Result<()> {
+    let (scheme, host) = address.split_once("://").unwrap_or(("https", address));
+    let authority = host.strip_suffix('/').unwrap_or(host);
+    ensure!(
+        !authority.is_empty()
+            && !authority.contains(['/', '\\', '?', '#', '@'])
+            && !address.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "请输入网关域名或完整的 HTTP(S) 网关地址"
+    );
+    let origin = gateway_origin(&format!("{scheme}://{authority}"))?;
+    if already_initialized(path, &origin)? {
+        return Ok(());
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut dirs = fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+    dirs.create(parent)
+        .with_context(|| format!("无法创建配置目录 {}", parent.display()))?;
+
+    let mut key = [0u8; 32];
+    OsRng.try_fill_bytes(&mut key).context("无法生成个人密钥")?;
+    let table = toml::Table::from_iter([
+        ("mode".into(), "enterprise".into()),
+        (
+            "gateway_url".into(),
+            origin.origin().ascii_serialization().into(),
+        ),
+        ("personal_key".into(), URL_SAFE_NO_PAD.encode(key).into()),
+    ]);
+    let contents = toml::to_string(&table)?;
+    // Publish the complete private file once, even if two initializations race.
+    let mut file = NamedTempFile::new_in(parent)?;
+    file.write_all(contents.as_bytes())?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(err)
+            if err.error.kind() == ErrorKind::AlreadyExists
+                && already_initialized(path, &origin)? =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err.error).with_context(|| format!("无法创建配置文件 {}", path.display())),
+    }
 }
 
 pub(super) fn select(mode: Option<Mode>, path: Option<PathBuf>) -> Result<Launch> {
@@ -96,23 +183,17 @@ impl Gateway {
             .get("gateway_url")
             .and_then(|v| v.as_str())
             .context("缺少 gateway_url")?;
-        let origin = Url::parse(address).map_err(|_| anyhow!("gateway_url 格式无效"))?;
-        ensure!(
-            origin.username().is_empty()
-                && origin.password().is_none()
-                && origin.query().is_none()
-                && origin.fragment().is_none()
-                && origin.path() == "/"
-                && matches!(origin.scheme(), "http" | "https"),
-            "网关地址必须是 HTTP 或 HTTPS 源"
-        );
+        let origin = gateway_origin(address)?;
         let key = table
             .get("personal_key")
             .and_then(|v| v.as_str())
             .context("缺少 personal_key")?;
-        if key.trim().is_empty() {
-            bail!("personal_key 不能为空");
-        }
+        ensure!(
+            (32..=512).contains(&key.len())
+                && key.trim() == key
+                && key.bytes().all(|b| (b' '..=b'~').contains(&b)),
+            "personal_key 需为 32 至 512 个可打印 ASCII 字符，首尾不能有空格"
+        );
         let mut authorization = HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|_| anyhow!("personal_key 格式无效"))?;
         authorization.set_sensitive(true);
@@ -137,7 +218,7 @@ mod tests {
 
     #[test]
     fn gateway_credentials_alone_do_not_select_enterprise() {
-        let legacy = "gateway_url='http://gateway.example.test:8080'\npersonal_key='test'";
+        let legacy = "gateway_url='http://gateway.example.test:8080'\npersonal_key='0123456789abcdef0123456789abcdef'";
         assert!(matches!(with_file(legacy, None).unwrap(), Launch::Personal));
         assert!(matches!(
             with_file(legacy, Some(Mode::Enterprise)).unwrap(),
@@ -153,6 +234,7 @@ mod tests {
             "mode='other'",
             "mode='enterprise'",
             "mode='enterprise'\ngateway_url='http://127.0.0.1'\npersonal_key=''",
+            "mode='enterprise'\ngateway_url='http://127.0.0.1'\npersonal_key='short'",
         ] {
             assert!(with_file(config, None).is_err());
         }

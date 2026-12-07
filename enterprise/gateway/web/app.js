@@ -3,9 +3,11 @@
   const rootTitle = document.title;
   const target = () => /^\/p\/([a-f0-9]{64})\/$/.exec(location.pathname)?.[1];
   const path = id => '/p/' + id + '/';
-  let sequence = 0, lastView = '', identity = '', pendingLogin = null, scan = null;
+  let lastView = '', identity = '', pendingLogin = null, scan = null;
+  let checking = null, hadSession = false, loggingOut = false;
   const tabKey = 'mcc.scan.tab', logoutKey = 'mcc.scan.logout';
-  let tabGrant = null, enrollment = null, confirmUnauthorized = null;
+  const AUTH_RECHECK_MS = 30_000;
+  let tabGrant = null, enrollment = null, unauthorizedSince = null;
   try { tabGrant = JSON.parse(sessionStorage.getItem(tabKey)); } catch {}
   function logoutVersion() {
     try { return localStorage.getItem(logoutKey); } catch { return null; }
@@ -30,11 +32,11 @@
     try { sessionStorage.setItem(tabKey, JSON.stringify(tabGrant)); } catch {}
     try { localStorage.setItem(tabKey, JSON.stringify(tabGrant)); } catch {}
   }
-  async function restoreScan(id) {
-    const tab = rememberedTab(id);
+  async function restoreScan(id, signal) {
+    const tab = rememberedTab(id) || rememberedTab();
     const target = id || tab?.id || null;
-    const restored = await post('/api/scan/restore', { target, resume: tab?.id === target ? tab.resume : undefined });
-    if (restored.id) rememberTab(restored);
+    const restored = await post('/api/scan/restore', { target, source: tab?.id, resume: tab?.resume }, signal);
+    if (restored.id && !signal.aborted) rememberTab(restored);
     return restored;
   }
   const host = $('terminal-host'), bar = document.querySelector('.terminal-top');
@@ -77,33 +79,51 @@
     $('back').hidden = false;
     show('status');
   }
-  async function api(url, options) {
-    const res = await fetch(url, { cache: 'no-store', ...options });
-    const data = await res.json();
-    if (!res.ok) throw Object.assign(new Error(data.error), { code: res.status });
-    return data;
+  async function api(url, { signal, ...options } = {}) {
+    const request = new AbortController();
+    const abort = () => request.abort();
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+    const timeout = setTimeout(abort, 15000);
+    try {
+      const res = await fetch(url, { cache: 'no-store', ...options, signal: request.signal });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw Object.assign(new Error(body?.error || res.statusText), { code: res.status });
+      }
+      return await res.json();
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', abort);
+    }
   }
-  function post(url, body) {
-    return api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  function post(url, body, signal) {
+    return api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
   }
-  function openScan(ticket, renew = false) {
+  async function openScan(ticket, signal, renew = false) {
     if (location.pathname !== '/' || location.hash !== '#scan/' + ticket) return null;
     if (scan?.ticket !== ticket) scan = { ticket, url: location.href };
     const entry = scan;
-    if (!entry.pending && (!entry.id || renew)) {
-      entry.pending = post('/api/scan/redeem', { ticket }).then(grant => {
-        entry.id = grant.id;
-        if (location.href === entry.url) rememberTab(grant);
-        return grant.id;
-      }).finally(() => { entry.pending = null; });
+    if (entry.id && !renew) return entry.id;
+    const grant = await post('/api/scan/redeem', { ticket }, signal);
+    if (!signal.aborted && location.href === entry.url) {
+      entry.id = grant.id;
+      rememberTab(grant);
     }
-    return entry.pending || entry.id;
+    return grant.id;
   }
   function sessionUrl(id) {
     return id === scan?.id ? scan.url : path(id);
   }
   function navigate(url, replace = false) {
     if (new URL(url, location.href).href !== location.href) history[replace ? 'replaceState' : 'pushState'](null, '', url);
+    refresh();
+  }
+  // Keep the original QR URL recoverable even while viewing a different terminal.
+  function selectSession(id) {
+    if (!scan?.id || location.href !== scan.url) return navigate(id ? sessionUrl(id) : '/');
+    const current = history.state?.scanId === scan.id ? history.state.processId : scan.id;
+    if (current !== id) history.pushState({ scanId: scan.id, processId: id }, '', scan.url);
     refresh();
   }
   function list(rows) {
@@ -125,7 +145,7 @@
         row.append(info, node('span', p.online ? '在线' : '离线', 'state' + (p.online ? '' : ' off')));
         if (p.online) {
           const link = node('a', '进入终端 →', 'link row-link');
-          link.href = sessionUrl(p.id); row.append(link);
+          link.href = sessionUrl(p.id); link.dataset.processId = p.id; row.append(link);
         }
         card.append(row);
       }
@@ -160,7 +180,7 @@
       if (i < 0) return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      navigate(tabs[(i + (e.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length].href);
+      selectSession(tabs[(i + (e.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length].dataset.processId);
     }, true);
     activate(frame, true);
   }
@@ -211,51 +231,72 @@
       host.append(frame);
     } else { frame.title = title; activate(frame, frame !== previous); }
   }
-  async function loadProcesses(id, ticket) {
+  async function loadProcesses(id, ticket, signal) {
     const url = '/api/processes' + (id ? '?target=' + id : '');
+    const directory = () => api(url, { signal });
+    const includesTarget = data => data && (!id || data.scope === id || data.processes.some(p => p.id === id));
     let data, authError;
-    try { data = await api(url); }
+    try { data = await directory(); }
     catch (err) { if (err.code !== 401) throw err; authError = err; }
-    if (data && (!id || data.scope === id || data.processes.some(p => p.id === id))) {
+    if (includesTarget(data)) {
       // Enrol tabs opened with a scan cookie from a previous gateway version.
       if (data.scope && !rememberedTab(data.scope) && enrollment !== data.scope) {
         enrollment = data.scope;
-        try { await restoreScan(data.scope); } catch { enrollment = null; }
+        try { await restoreScan(data.scope, signal); } catch { enrollment = null; }
       }
       return data;
     }
     // A full login for another account can coexist with a remembered scan.
-    const restored = await restoreScan(id);
-    if (restored.id || (ticket && await openScan(ticket, true))) {
-      try { return await api(url); }
-      catch (err) {
-        // The gateway accepted the grant. A failed follow-up must not tear down the live frame.
-        if (err.code === 401) throw new Error('正在恢复终端连接');
+    let restored;
+    try {
+      restored = await restoreScan(id, signal);
+      if (restored.id) {
+        const refreshed = await directory();
+        if (!ticket || includesTarget(refreshed)) return refreshed;
+      }
+    } catch (err) {
+      if (signal.aborted || !ticket) {
+        if (restored?.id && err.code === 401) throw new Error('正在恢复终端连接');
         throw err;
       }
+    }
+    // Reopening the QR URL signs in again, even if an older restore proof is unusable.
+    if (ticket) {
+      await openScan(ticket, signal, true);
+      return directory();
     }
     if (authError) throw authError;
     return data;
   }
   async function refresh() {
-    if (document.hidden) return;
-    const serial = ++sequence;
+    if (document.hidden || loggingOut) return;
+    const url = location.href, selection = history.state?.processId;
+    if (checking?.url === url && checking.selection === selection && !checking.controller.signal.aborted) return;
+    checking?.controller.abort();
     const scanRoute = location.pathname === '/' && location.hash.startsWith('#scan/');
     const ticket = scanRoute && /^#scan\/([\w-]{32})$/.exec(location.hash)?.[1];
     if (scanRoute && !ticket) { lastView = ''; return status('扫码链接格式无效。'); }
     const next = !scanRoute && location.pathname === '/' && new URLSearchParams(location.search).get('next');
+    const controller = new AbortController(), { signal } = controller;
+    checking = { url, selection, controller };
     let id = target() || (/^[a-f0-9]{64}$/.test(next) ? next : null);
     try {
-      if (ticket) id = await openScan(ticket);
-      if (serial !== sequence) return;
-      const data = await loadProcesses(id, ticket);
-      if (serial !== sequence) return;
-      confirmUnauthorized = null;
+      let source;
+      if (ticket) {
+        source = await openScan(ticket, signal);
+        id = history.state?.scanId === source ? history.state.processId : source;
+      }
+      if (signal.aborted) return;
+      const data = await loadProcesses(source || id, ticket, signal);
+      if (signal.aborted) return;
+      hadSession = true;
+      unauthorizedSince = null;
       if (next && id) history.replaceState(null, '', path(id));
-      const key = JSON.stringify([data.owner, data.scope]);
+      const key = data.identity ?? JSON.stringify([data.owner, data.scope]);
       if (identity !== key) { $('terminal-host').replaceChildren(); identity = key; }
       $('logout').hidden = false;
       const rows = data.processes.sort((a, b) => a.device.localeCompare(b.device) || a.started - b.started || a.id.localeCompare(b.id));
+      if (source && id && id !== source && !rows.some(p => p.id === id)) id = source;
       const frame = activeFrame();
       if (frame?.hasAttribute('data-load-failed') && frame.dataset.processId === id && rows.some(p => p.id === id && p.online)) {
         frame.removeAttribute('data-load-failed');
@@ -271,26 +312,32 @@
       if (!p.online && !$('terminal-host').querySelector('[data-process-id="' + id + '"]')) return status('设备已离线，正在等待重新连接。');
       terminal(p, rows);
     } catch (e) {
-      if (serial !== sequence) return;
+      if (signal.aborted) return;
       lastView = '';
+      const sameView = id ? !$('terminal-view').hidden && activeFrame()?.dataset.processId === id : !$('list-view').hidden;
+      if (e.code !== 401) unauthorizedSince = null;
       if (ticket) {
         if ($('terminal-view').hidden || !id || activeFrame()?.dataset.processId !== id) {
           status(e.code === 410 ? '终端已离线或扫码链接已失效。终端重新上线后会自动重试。' : '暂时无法连接扫码终端，正在重试。');
         }
       } else if (e.code === 401) {
-        if (id && activeFrame()?.dataset.processId === id && confirmUnauthorized !== id) {
-          confirmUnauthorized = id;
-          setTimeout(refresh, 1000);
-          return;
+        if (identity && sameView) {
+          // Keep the current view while foreground requests recheck its credentials.
+          const time = performance.now();
+          unauthorizedSince ??= time;
+          if (time - unauthorizedSince < AUTH_RECHECK_MS) return;
         }
+        unauthorizedSince = null;
         $('terminal-host').replaceChildren(); identity = ''; $('logout').hidden = true;
         if (pendingLogin !== id) $('recovery-process').hidden = true;
         pendingLogin = id;
         show('login');
       } else if (e.code === 409) {
         $('logout').hidden = false;
-        if ($('terminal-view').hidden || activeFrame()?.dataset.processId !== id) status(e.message);
-      } else if ($('terminal-view').hidden) status('暂时无法连接网关，正在重试。');
+        if (!sameView) status(e.message);
+      } else if (!sameView) status('暂时无法连接网关，正在重试。');
+    } finally {
+      if (checking?.controller === controller) checking = null;
     }
   }
   const picker = $('recovery-process');
@@ -310,10 +357,13 @@
       }
       $('login-form').reset(); $('login-error').textContent = '';
       pendingLogin = null; picker.hidden = true;
+      checking?.controller.abort();
       navigate(recover ? '/#scan/' + result.ticket : id ? path(id) : '/', true);
     } catch (err) { $('login-error').textContent = err.message; }
   };
   $('logout').onclick = async () => {
+    loggingOut = true;
+    checking?.controller.abort();
     try {
       await api('/api/session', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rememberedTab() || {}) });
       forgetTab();
@@ -323,25 +373,40 @@
       } catch {}
       location.replace('/');
     }
-    catch { status('退出失败，请检查连接后重试。'); }
+    catch { loggingOut = false; status('退出失败，请检查连接后重试。'); }
   };
-  $('session-select').onchange = e => navigate(sessionUrl(e.target.value));
+  $('session-select').onchange = e => selectSession(e.target.value);
   document.addEventListener('click', e => {
     const link = e.target.closest('a');
     if (!link || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || link.origin !== location.origin) return;
-    e.preventDefault(); navigate(link.href);
+    e.preventDefault();
+    if (link.dataset.processId) selectSession(link.dataset.processId);
+    else if (link.classList.contains('workbench-back')) selectSession(null);
+    else navigate(link.href);
   });
   window.addEventListener('popstate', refresh);
   window.addEventListener('hashchange', refresh);
   window.addEventListener('storage', e => {
-    if (e.key === logoutKey && e.newValue && location.hash.startsWith('#scan/')) location.replace('/');
+    if (e.key === logoutKey && e.newValue) {
+      loggingOut = true;
+      checking?.controller.abort();
+      location.replace('/');
+    }
   });
+  function suspend() {
+    checking?.controller.abort();
+    unauthorizedSince = null;
+  }
+  window.addEventListener('pagehide', suspend);
   window.addEventListener('pageshow', e => { if (e.persisted) refresh(); });
+  window.addEventListener('focus', refresh);
   window.addEventListener('online', refresh);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { ++sequence; confirmUnauthorized = null; }
+    if (document.hidden) suspend();
     else refresh();
   });
   refresh();
-  setInterval(() => { if ($('login-view').hidden) refresh(); }, 5000);
+  setInterval(() => {
+    if ($('login-view').hidden || hadSession || pendingLogin || rememberedTab()) refresh();
+  }, 5000);
 })();

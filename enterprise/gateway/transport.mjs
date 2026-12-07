@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { WebSocket } from 'ws';
-import { digest, display, processId, scanRestoreToken, scanTicket, secret } from './config.mjs';
+import { digest, display, keyIdentity, processId, scanRestoreToken, scanTicket, secret } from './config.mjs';
 import { LEASE } from './store.mjs';
 
 const MAX_BUFFER = 2 * 1024 * 1024;
@@ -51,15 +51,17 @@ export function acceptAgent(ctx, ws, grant, personalKey) {
     if (m.type === 'register' && !registering && typeof m.instance === 'string' && /^[a-f0-9]{32}$/.test(m.instance) &&
         typeof m.device === 'string' && typeof m.program === 'string' && Number.isSafeInteger(m.started)) {
       registering = true;
-      const id = processId(grant.owner, m.instance);
-      const ticket = scanTicket(personalKey, id);
-      p = { id, owner: grant.owner, key: grant.key, scanHash: digest(ticket), restoreHash: digest(scanRestoreToken(ticket)), node: ctx.node,
-        generation: secret(16), device: display(m.device), program: display(m.program), title: display(m.title),
-        started: m.started, lease: Date.now() + LEASE * 1000 };
-      channel.generation = p.generation;
       serial(async () => {
         if (!ctx.valid(grant)) return stop(ws, 1008);
-        await ctx.store.process(p);
+        const id = processId(keyIdentity(grant.key), m.instance);
+        const previous = await ctx.store.previousProcessIds(grant.key, m.instance, id, ctx.legacyName(grant.key));
+        const aliases = previous.map(id => ({ id, restoreHash: digest(scanRestoreToken(scanTicket(personalKey, id))) }));
+        const ticket = scanTicket(personalKey, id);
+        p = { id, key: grant.key, ...(aliases.length && { aliases }), scanHash: digest(ticket), restoreHash: digest(scanRestoreToken(ticket)),
+          node: ctx.node, nodeInstance: ctx.nodeInstance, generation: secret(16), device: display(m.device),
+          program: display(m.program), title: display(m.title), started: m.started, lease: Date.now() + LEASE * 1000 };
+        channel.generation = p.generation;
+        if (ws.readyState !== WebSocket.OPEN || !ctx.valid(grant) || !await ctx.store.process(p)) return ws.terminate();
         if (ws.readyState !== WebSocket.OPEN) return;
         if ((await ctx.store.get('process:' + p.id))?.generation !== p.generation) return ws.terminate();
         if (ws.readyState !== WebSocket.OPEN) return;
@@ -68,7 +70,7 @@ export function acceptAgent(ctx, ws, grant, personalKey) {
         ctx.agents.set(p.id, channel);
         active = true;
         if (!control(ws, { type: 'registered', id, ticket: m.scan === true ? ticket : undefined })) return ws.terminate();
-        ctx.audit('registered', grant.owner, p.id);
+        ctx.audit('registered', grant.key, p.id);
       });
     } else if (active && m.type === 'title' && Number.isSafeInteger(m.version)) {
       if (m.version <= lastTitle) return;

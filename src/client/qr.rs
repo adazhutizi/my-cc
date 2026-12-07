@@ -123,7 +123,7 @@ pub(super) fn show(gateway: &Gateway) -> Result<()> {
     mac.update(b"my-cc/scan/v1\0");
     mac.update(process.id.as_bytes());
     let ticket = URL_SAFE_NO_PAD.encode(&mac.finalize().into_bytes()[..24]);
-    // The same account can have PTYs registered with different keys. Verify this exact grant.
+    // Verify the selected terminal's ticket before printing it.
     let scan = agent
         .post(gateway.origin.join("api/scan/redeem")?.as_str())
         .set("Origin", &origin)

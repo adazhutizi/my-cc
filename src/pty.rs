@@ -61,7 +61,7 @@ impl PtyProcess {
         };
 
         cmd.cwd(std::env::current_dir()?);
-        for (k, v) in std::env::vars() {
+        for (k, v) in std::env::vars_os() {
             cmd.env(&k, &v);
         }
 

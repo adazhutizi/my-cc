@@ -14,11 +14,27 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let mut argv: Vec<_> = std::env::args_os().collect();
+    let mut initializing = false;
+    for arg in argv.iter_mut().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if let Some(suffix) = arg.to_str().and_then(|s| s.strip_prefix("--init")) {
+            initializing = true;
+            // Accept --initDOMAIN alongside clap's --init DOMAIN and --init=DOMAIN.
+            if !suffix.is_empty() && !suffix.starts_with('=') {
+                *arg = format!("--init={suffix}").into();
+            }
+        }
+    }
+    let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
             if !err.use_stderr() {
                 let _ = err.print(); // Explicit --help or --version.
+            } else if initializing {
+                eprintln!("请使用 my-cc --init <网关地址> [--config <文件>]");
             }
             return ExitCode::from(err.exit_code() as u8);
         }
@@ -27,7 +43,12 @@ fn main() -> ExitCode {
     let command = args.next_if(|arg| !arg.starts_with('-'));
     match cli.options.run(command, args.collect()) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+        Err(err) => {
+            if initializing {
+                eprintln!("初始化失败，{err:#}");
+            }
+            ExitCode::FAILURE
+        }
     }
 }
 
