@@ -1,4 +1,7 @@
+use futures_util::{FutureExt, StreamExt};
 use my_cc::bus::EventBus;
+use my_cc::protocol::{Message, MessageType};
+use my_cc::session::terminal_frames;
 
 #[tokio::test]
 async fn broadcast_output_to_multiple_subscribers() {
@@ -94,4 +97,51 @@ async fn resize_broadcast() {
     assert_eq!(rows, 50);
     assert_eq!(cols, 160);
     assert_eq!(bus.current_size(), Some((50, 160)));
+}
+
+#[tokio::test]
+async fn terminal_streams_join_live_output_at_their_own_replay_boundary() {
+    let bus = EventBus::new(8);
+    bus.send_resize(24, 80);
+    bus.send_output(vec![1]);
+    bus.send_output(vec![2]);
+    let full = terminal_frames(&bus, 0);
+    let resumed = terminal_frames(&bus, 1);
+    tokio::pin!(full, resumed);
+    // This arrives after subscribing and before either browser finishes its replay.
+    bus.send_output(vec![3]);
+    for (stream, replay_all) in [(&mut full, true), (&mut resumed, false)] {
+        let mut next = || {
+            stream
+                .next()
+                .now_or_never()
+                .expect("frame is ready")
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(next().parse_resize(), Some((24, 80)));
+        assert_eq!(next().encode(), Message::replay_mode(replay_all).encode());
+        if replay_all {
+            assert_eq!(next().parse_output(), Some((1, &[1][..])));
+        }
+        assert_eq!(next().parse_output(), Some((2, &[2][..])));
+        assert_eq!(next().msg_type, MessageType::ReplayEnd);
+        assert_eq!(next().parse_output(), Some((3, &[3][..])));
+        assert!(stream.next().now_or_never().is_none());
+    }
+    bus.send_resize(40, 100);
+    assert_eq!(
+        resumed.next().await.unwrap().unwrap().parse_resize(),
+        Some((40, 100))
+    );
+}
+
+#[test]
+fn replay_cursor_from_a_previous_process_starts_a_full_replay() {
+    let bus = EventBus::new(8);
+    assert!(bus.output_replay_from(50).0);
+    bus.send_output(vec![1]);
+    let (full, events) = bus.output_replay_from(50);
+    assert!(full);
+    assert_eq!(events[0].seq, 1);
 }

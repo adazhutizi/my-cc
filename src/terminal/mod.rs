@@ -5,16 +5,39 @@ mod windows;
 
 use anyhow::Result;
 use crossterm::terminal;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use std::future::Future;
+use std::io::IsTerminal;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{broadcast, mpsc};
 
-use crate::bus::EventBus;
+use crate::bus::{ConsoleOutput, EventBus};
 
 #[cfg(unix)]
-use unix::{spawn_input_reader, spawn_resize_watcher};
+use unix::watch_size;
 #[cfg(windows)]
-use windows::{spawn_input_reader, spawn_resize_watcher};
+use windows::watch_size;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleMode {
+    Interactive,
+    Piped,
+}
+
+impl ConsoleMode {
+    pub fn detect() -> Self {
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            Self::Interactive
+        } else {
+            Self::Piped
+        }
+    }
+
+    pub(crate) fn enter(self) -> Result<Option<TerminalGuard>> {
+        (self == Self::Interactive)
+            .then(TerminalGuard::enter_raw_mode)
+            .transpose()
+    }
+}
 
 pub struct TerminalGuard {
     #[cfg(windows)]
@@ -25,9 +48,13 @@ impl TerminalGuard {
     pub fn enter_raw_mode() -> Result<Self> {
         terminal::enable_raw_mode()?;
         #[cfg(windows)]
-        let input_mode = windows::enable_virtual_terminal_input()
-            .map(Some)
-            .map_err(anyhow::Error::from)?;
+        let input_mode = match windows::enable_virtual_terminal_input() {
+            Ok(mode) => Some(mode),
+            Err(err) => {
+                let _ = terminal::disable_raw_mode();
+                return Err(err.into());
+            }
+        };
 
         Ok(TerminalGuard {
             #[cfg(windows)]
@@ -53,46 +80,100 @@ pub fn get_terminal_size() -> (u16, u16) {
         .unwrap_or((24, 80))
 }
 
-pub async fn run_local_terminal(bus: EventBus) -> Result<()> {
-    let mut output_rx = bus.subscribe_output();
-    let mut stdout = tokio::io::stdout();
+#[cfg(feature = "client")]
+pub(crate) async fn record_startup_cursor(bus: &EventBus) {
+    #[cfg(windows)]
+    let position = windows::cursor_position();
+    #[cfg(unix)]
+    let position = unix::cursor_position(bus).await;
 
-    let output_handle = tokio::spawn(async move {
-        while let Ok(event) = output_rx.recv().await {
-            if stdout.write_all(&event.data).await.is_err() {
-                break;
-            }
-            let _ = stdout.flush().await;
-        }
-    });
-
-    let input_handle = spawn_input_reader(bus.input_sender());
-    let resize_handle = spawn_resize_watcher(bus.clone_inner());
-
-    tokio::select! {
-        _ = output_handle => {}
-        _ = input_handle => {}
+    if let Some((row, col)) = position {
+        // Only the browser starts on an empty screen. The host cursor is already here.
+        bus.record_output(format!("\x1b[{row};{col}H").as_bytes());
     }
-    resize_handle.abort();
-    Ok(())
 }
 
-fn spawn_stdin_byte_reader(input_sender: mpsc::Sender<Vec<u8>>) -> JoinHandle<()> {
-    use tokio::io::AsyncReadExt;
+pub async fn run_local_terminal(bus: EventBus) -> Result<()> {
+    forward_console(
+        &bus,
+        bus.subscribe_output(),
+        ConsoleMode::Interactive,
+        std::future::pending(),
+    )
+    .await
+}
 
-    tokio::spawn(async move {
-        let mut stdin = tokio::io::stdin();
-        let mut buf = [0u8; 256];
+impl ConsoleOutput {
+    async fn write(self, stdout: &mut tokio::io::Stdout) -> std::io::Result<()> {
+        match self {
+            Self::Stdout(bytes) => {
+                stdout.write_all(&bytes).await?;
+                stdout.flush().await
+            }
+            Self::Stderr(text) => {
+                let mut stderr = tokio::io::stderr();
+                stderr.write_all(text.as_bytes()).await?;
+                stderr.flush().await
+            }
+        }
+    }
+}
+
+pub(crate) async fn forward_console<T: Clone + Into<ConsoleOutput>>(
+    bus: &EventBus,
+    mut output: broadcast::Receiver<T>,
+    mode: ConsoleMode,
+    finished: impl Future<Output = ()>,
+) -> Result<()> {
+    let resize = watch_size(bus);
+    let input = read_stdin(bus.input_sender());
+    let display = async {
+        let mut stdout = tokio::io::stdout();
+        tokio::pin!(finished);
         loop {
-            match stdin.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if input_sender.send(buf[..n].to_vec()).await.is_err() {
-                        break;
-                    }
-                }
+            let event = tokio::select! {
+                biased;
+                _ = &mut finished => break,
+                event = output.recv() => match event {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            };
+            event.into().write(&mut stdout).await?;
+        }
+        // Flush the queued tail, even if a descendant continues writing to the PTY.
+        for _ in 0..output.len() {
+            match output.try_recv() {
+                Ok(event) => event.into().write(&mut stdout).await?,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             }
         }
-    })
+        Ok(())
+    };
+    tokio::pin!(display, input, resize);
+    let mut reading = true;
+    let mut watching = mode == ConsoleMode::Interactive;
+    loop {
+        tokio::select! {
+            result = &mut display => return result,
+            _ = &mut input, if reading => {
+                if mode == ConsoleMode::Interactive { return Ok(()); }
+                // A redirected stdin may close while remote users are still typing.
+                reading = false;
+            }
+            _ = &mut resize, if watching => watching = false,
+        }
+    }
+}
+
+async fn read_stdin(sender: mpsc::Sender<Vec<u8>>) {
+    let mut stdin = tokio::io::stdin();
+    let mut buf = [0; 256];
+    while let Ok(n) = stdin.read(&mut buf).await {
+        if n == 0 || sender.send(buf[..n].to_vec()).await.is_err() {
+            break;
+        }
+    }
 }

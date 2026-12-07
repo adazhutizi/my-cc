@@ -1,0 +1,234 @@
+use anyhow::{bail, ensure, Context, Result};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use qrcode::{render::unicode::Dense1x2, QrCode};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+// The Node fixture starts a private gateway and checks the actual browser protocol.
+#[test]
+#[ignore = "requires Node and pnpm --dir enterprise/gateway install && run build"]
+fn real_terminal_and_scan() -> Result<()> {
+    for (cols, rows, shell_lines) in [(150, 64, 4), (32, 70, 6), (32, 24, 12), (80, 30, 0)] {
+        check_terminal(cols, rows, shell_lines, false).with_context(|| {
+            format!("terminal {cols}x{rows}, {shell_lines} preceding shell lines")
+        })?;
+    }
+    check_terminal(100, 40, 0, true).context("gateway unavailable until after the child paints")
+}
+
+fn check_reprinted_qr(config: &str, expected: &str) -> Result<()> {
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_my-cc"));
+    cmd.args(["--config", config, "--qr"]);
+    let pair = native_pty_system().openpty(PtySize {
+        rows: 80,
+        cols: 150,
+        pixel_width: 0,
+        pixel_height: 0,
+    })?;
+    let mut child = pair.slave.spawn_command(cmd)?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader()?;
+    let mut writer = pair.master.take_writer()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 4096];
+        while let Ok(n) = reader.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if chunk[..n].windows(4).any(|s| s == b"\x1b[6n") {
+                let _ = writer.write_all(b"\x1b[1;1R");
+                let _ = writer.flush();
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+        let _ = tx.send(bytes);
+    });
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "QR command failed");
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("QR command timed out");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(pair.master);
+    let bytes = rx.recv_timeout(Duration::from_secs(3))?;
+    let text = String::from_utf8_lossy(&bytes);
+    ensure!(
+        !text.contains("http://") && !text.contains("/#scan/"),
+        "QR command printed the link"
+    );
+    compare_qr(&text, expected)
+}
+
+fn compare_qr(mut text: &str, expected: &str) -> Result<()> {
+    for row in expected.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        text = text
+            .split_once(row)
+            .context("QR differs from the running terminal")?
+            .1;
+    }
+    Ok(())
+}
+
+fn check_terminal(cols: u16, rows: u16, shell_lines: u16, late_gateway: bool) -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("enterprise/gateway/test/linked.mjs");
+    let mut command = Command::new("node");
+    command.arg(&fixture);
+    if late_gateway {
+        command.arg("--late-gateway");
+    }
+    let mut node = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = (|| -> Result<()> {
+        let mut stdout = BufReader::new(node.stdout.take().unwrap());
+        let mut path = String::new();
+        stdout.read_line(&mut path)?;
+        let mut cmd = CommandBuilder::new("node");
+        cmd.env("RUST_LOG", "trace");
+        cmd.arg(&fixture);
+        cmd.arg("--shell");
+        cmd.arg(shell_lines.to_string());
+        cmd.arg(env!("CARGO_BIN_EXE_my-cc"));
+        cmd.arg("--config");
+        cmd.arg(path.trim());
+        cmd.arg("--");
+        cmd.arg("node");
+        cmd.arg(fixture.to_str().unwrap());
+        cmd.arg("--child");
+        let pair = native_pty_system().openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+        let mut agent = pair.slave.spawn_command(cmd)?;
+        drop(pair.slave);
+        let mut output = pair.master.try_clone_reader()?;
+        let mut input = pair.master.take_writer()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            let mut lines = Vec::new();
+            let mut markers = ["MCC-READY", "confirmed:ONE", "confirmed:THREE"]
+                .into_iter()
+                .peekable();
+            while let Ok(n) = output.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                // ConPTY asks before the shell runs. On Unix the launcher asks
+                // after the shell has printed its lines and before drawing the QR.
+                if buf[..n].windows(4).any(|s| s == b"\x1b[6n") {
+                    #[cfg(windows)]
+                    let _ = input.write_all(b"\x1b[1;1R");
+                    #[cfg(unix)]
+                    if shell_lines > 0 {
+                        let _ = write!(input, "early-input\r\x1b[{};1R", shell_lines + 1);
+                    }
+                    let _ = input.flush();
+                }
+                if markers.peek().is_none() {
+                    continue;
+                }
+                lines.extend_from_slice(&buf[..n]);
+                while markers
+                    .next_if(|marker| lines.windows(marker.len()).any(|s| s == marker.as_bytes()))
+                    .is_some()
+                {
+                    if tx.send(lines.clone()).is_err() {
+                        return;
+                    }
+                }
+                if lines.len() > 256_000 {
+                    break;
+                }
+            }
+        });
+        let checked = (|| -> Result<()> {
+            rx.recv_timeout(Duration::from_secs(10))
+                .context("child did not start")?;
+            let mut capture_pipe = node.stdin.take().context("fixture stdin")?;
+            if late_gateway {
+                writeln!(capture_pipe, "local-ready")?;
+                capture_pipe.flush()?;
+            }
+            let mut url = String::new();
+            stdout.read_line(&mut url)?;
+            let capture = rx
+                .recv_timeout(Duration::from_secs(25))
+                .context("did not receive the terminal output")?;
+            let text = String::from_utf8_lossy(&capture);
+            ensure!(
+                !text.contains("http://")
+                    && !text.contains("/#scan/")
+                    && !text.contains("扫码打开当前终端"),
+                "launcher printed text alongside the QR"
+            );
+            let qr = QrCode::new(url.trim())?.render::<Dense1x2>().build();
+            ensure!(
+                text.contains('█') != late_gateway,
+                "unexpected startup QR state"
+            );
+            #[cfg(unix)]
+            if shell_lines > 0 {
+                ensure!(
+                    text.contains("confirmed:EARLY-INPUT"),
+                    "lost input during cursor query"
+                );
+            }
+            if late_gateway {
+                check_reprinted_qr(path.trim(), &qr)?;
+            } else if qr.lines().next().unwrap().chars().count() <= usize::from(cols) {
+                compare_qr(&text, &qr)?;
+            }
+            // Compare the host screen with the browser's xterm buffer in the fixture.
+            // Preserve each QR cell's width without passing the credentials on.
+            serde_json::to_writer(
+                &mut capture_pipe,
+                &serde_json::json!({ "cols": cols, "rows": rows, "trace": text.replace(['█', '▀', '▄'], " ") }),
+            )?;
+            writeln!(capture_pipe)?;
+            drop(capture_pipe);
+            let mut result = String::new();
+            stdout.read_line(&mut result)?;
+            if result.trim() != "verified" {
+                bail!("gateway fixture failed");
+            }
+            let capture = rx.recv_timeout(Duration::from_secs(5))?;
+            let trace = String::from_utf8_lossy(&capture);
+            let (_, running) = trace
+                .split_once("MCC-READY")
+                .context("missing child output")?;
+            ensure!(
+                !trace.contains("gateway:") && !trace.contains("后台重试"),
+                "gateway printed a diagnostic"
+            );
+            ensure!(
+                !running.contains(['█', '▀', '▄']),
+                "a QR was printed after startup"
+            );
+            Ok(())
+        })();
+        let _ = agent.kill();
+        let _ = agent.wait();
+        checked
+    })();
+    let _ = node.kill();
+    let _ = node.wait();
+    result
+}

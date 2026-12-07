@@ -2,7 +2,9 @@
 
 # my-cc
 
-Rust-based terminal proxy. Runs arbitrary terminal programs (such as Claude Code, vim, htop) via a PTY proxy, enabling real-time synchronized operations between the local terminal and remote Web clients.
+[中文](README.md)
+
+`my-cc` runs programs such as Claude Code, vim, and htop in a PTY. The local terminal and browser share the same live session. In personal mode, the browser connects directly to the host. In enterprise mode, multiple workstations connect to one gateway.
 
 ## Features
 
@@ -13,11 +15,15 @@ Rust-based terminal proxy. Runs arbitrary terminal programs (such as Claude Code
 - **Adaptive Resizing** — Automatically syncs resize events from either the local terminal or Web end
 - **Proportional Scaling** — Web client scales the terminal display proportionally to the actual browser width, ensuring consistency across desktop and mobile
 - **Mobile Shortcuts** — Web client displays common shortcut buttons like Esc, Tab, Shift+Tab, arrow keys, and `/` on mobile devices
-- **Keyboard Avoidance** — When the mobile keyboard pops up, the bottom status bar and shortcut bar automatically shift up to avoid being obscured
+- **Keyboard Avoidance** — The terminal and shortcuts fit the space above the mobile keyboard
 - **Token Authentication** — Optional WebSocket connection authentication
 - **Auto-Reconnection** — Exponential backoff retry for Web clients upon disconnection
+
 ![Demo](docs/imgs/demo.png)
+
 ## Quick Start
+
+Run `cargo install --locked --path .` from the repository root to install the `my-cc` client.
 
 ```bash
 # Build
@@ -36,9 +42,36 @@ my-cc --port 9090 --token mysecret
 my-cc -- vim /path/to/file
 ```
 
-Open `http://localhost:8080` in a browser to view the synchronized terminal.
+In personal mode, open `http://localhost:8080` in a browser to view the synchronized terminal.
 
 When using a token, include it as a query parameter: `http://localhost:8080?token=mysecret`
+
+## Startup mode
+
+`my-cc` selects one mode per process. The `--mode` flag takes precedence over the top-level TOML field `mode`. A missing file or omitted field defaults to `personal`, including files containing saved gateway credentials.
+
+```sh
+my-cc --mode personal
+my-cc --mode enterprise --config gateway.toml
+```
+
+Personal mode starts a local web server. In enterprise mode, the workstation connects out to the gateway, where phones and browsers can reach the terminal. To make enterprise mode the default, save the following as the client's `gateway.toml`, using the address and personal key from your gateway administrator.
+
+```toml
+mode = "enterprise"
+gateway_url = "http://gateway.example.com:8080"
+personal_key = "<personal key issued by your administrator>"
+```
+
+The default path on Windows is `%APPDATA%\my-cc\gateway.toml`. On macOS and Linux it is `~/.config/my-cc/gateway.toml`, or `$XDG_CONFIG_HOME/my-cc/gateway.toml` when set. To override the path, use `--config` or the `MCC_CONFIG` environment variable. The flag takes precedence.
+
+### Mobile access and session switching
+
+- **Open and bookmark a terminal.** Scan the QR code displayed on the workstation at startup. The browser keeps the full `/#scan/…` address. Opening that bookmark works even after the browser loses its login, as long as the original process is online and the key is valid. Anyone with the complete link can operate that terminal.
+- **Recover the original link.** If the phone only has an older process URL or the login page, enter the personal key used to start the terminal and tap **找回扫码链接** (Recover scan link). Choose a terminal if prompted. On the workstation, you can also run `my-cc --qr` in a separate terminal to display the same QR code again.
+- **Switch terminals.** Sign in with your personal key at the gateway home page to see your processes across devices. On mobile, tap a terminal title in the tab strip above the bottom status bar. The strip hides while the keyboard is open or reading mode is active.
+
+Administrators can run the gateway with Node.js 24+ and pnpm, or use the included Dockerfile to deploy a single HTTP gateway container. A standalone gateway keeps its state in memory. Multiple instances can share state through Redis. [Gateway setup guide](enterprise/README.md) · [Docker deployment](enterprise/README.md#docker)
 
 ## CLI Arguments
 
@@ -46,10 +79,15 @@ When using a token, include it as a query parameter: `http://localhost:8080?toke
 |------|--------|------|
 | `command` | `$SHELL` (`powershell` on Windows) | Command to proxy and run |
 | `args...` | None | Command arguments (passed after `--`) |
-| `--port` | `8080` | Web server port |
-| `--token` | None | WebSocket connection authentication token |
+| `--mode` | Configured `mode`, otherwise `personal` | Select `personal` or `enterprise` for this run |
+| `--config` | `MCC_CONFIG` or `my-cc/gateway.toml` in the user config directory | Client configuration file |
+| `--qr` | Off | Display the QR code for an online enterprise terminal. Can be used with `--config`. |
+| `--port` | `8080` | Personal web server port |
+| `--token` | None | Personal WebSocket authentication token |
 
 ## Architecture
+
+The diagram shows personal mode. Enterprise mode shares the same PTY and browser terminal page and forwards the terminal stream through the gateway. [Gateway architecture and protocol](enterprise/architecture.md)
 
 ```
                     ┌──────────────────┐
@@ -127,7 +165,7 @@ The mobile Web client displays a shortcut bar below the terminal to compensate f
 - Up, Down, Left, Right arrow keys
 - A toggle for half-width and full-width punctuation
 
-These buttons do not alter the backend protocol; they fundamentally send normal input bytes or terminal control sequences to the PTY via WebSocket. When the input method pops up, the frontend adjusts the bottom margin based on the browser's visible viewport, keeping the shortcut bar and status bar above the soft keyboard.
+These buttons send input bytes or terminal control sequences to the PTY over WebSocket. When the keyboard opens, the terminal layout follows the visible viewport to keep the shortcuts accessible.
 
 ## Project Structure
 
@@ -138,15 +176,21 @@ src/
 ├── protocol.rs    # Binary message protocol encoding/decoding
 ├── bus.rs         # Event bus
 ├── pty.rs         # PTY management
+├── session.rs     # Terminal session and replay shared by both modes
+├── client/        # Mode selection, gateway connection, and QR codes
 ├── terminal/      # Local terminal control
 │   ├── mod.rs     # raw mode, local terminal forwarding
 │   ├── unix.rs    # SIGWINCH window change listening
 │   └── windows.rs # Polling for window changes, enables Windows VT input
 └── server.rs      # HTTP + WebSocket server
 static/
-└── index.html     # xterm.js frontend (embedded at compile time)
+├── index.html     # xterm.js page shared by both modes
+└── terminal-viewport.js  # Mobile keyboard and viewport layout
+enterprise/gateway/       # Node.js gateway and process directory UI
+deploy/gateway/           # Gateway Dockerfile
 tests/
 ├── ime_input.html # Browser input method regression tests
+├── linked.rs      # End-to-end PTY and gateway test
 ├── test_protocol.rs
 └── test_bus.rs
 ```
@@ -159,9 +203,6 @@ cargo test
 
 # Run in development mode
 cargo run -- /bin/sh
-
-# View logs
-RUST_LOG=debug cargo run -- claude
 ```
 
 To run the browser input method regression tests, run `python -m http.server 8000 --bind 127.0.0.1` from the repository root and open `http://127.0.0.1:8000/tests/ime_input.html`. The page shows `PASS` when the dictation, text replacement, backspace, and composition tests pass.

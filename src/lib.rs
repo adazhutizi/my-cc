@@ -1,5 +1,9 @@
 pub mod bus;
+#[cfg(feature = "client")]
+pub mod client;
 pub mod protocol;
 pub mod pty;
+#[cfg(feature = "web-server")]
 pub mod server;
+pub mod session;
 pub mod terminal;

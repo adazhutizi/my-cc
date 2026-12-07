@@ -3,17 +3,53 @@ name = "my-cc"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["client"]
+client = [
+    "web-server", "dep:clap", "dep:hostname", "dep:nix", "dep:qrcode", "dep:rand",
+    "dep:serde", "dep:serde_json", "dep:tokio-tungstenite", "dep:toml", "dep:url", "dep:vte",
+    "dep:ureq", "dep:native-tls", "dep:hmac", "dep:sha2", "dep:base64",
+]
+web-server = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:hyper-tungstenite"]
+
+[[bin]]
+name = "my-cc"
+path = "src/main.rs"
+required-features = ["client"]
+
+[[test]]
+name = "linked"
+required-features = ["client"]
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 portable-pty = "0.9"
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http-body-util = "0.1"
-hyper-tungstenite = "0.19"
+hyper = { version = "1", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper-tungstenite = { version = "0.19", optional = true }
 futures-util = "0.3"
 crossterm = { version = "0.29", default-features = false, features = ["windows"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 log = "0.4"
-env_logger = "0.11"
 anyhow = "1"
+hostname = { version = "0.4", optional = true }
+qrcode = { version = "0.14", default-features = false, optional = true }
+ureq = { version = "2.12", default-features = false, features = ["native-tls", "json"], optional = true }
+native-tls = { version = "0.2", optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+base64 = { version = "0.22", optional = true }
+rand = { version = "0.9", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tokio-tungstenite = { version = "0.28", features = ["native-tls"], optional = true }
+toml = { version = "0.8", optional = true }
+url = { version = "2", optional = true }
+vte = { version = "0.15", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", features = ["poll"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::service::service_fn;
@@ -11,8 +11,10 @@ use tokio::net::TcpListener;
 
 use crate::bus::EventBus;
 use crate::protocol;
+use crate::session::terminal_frames;
 
 static INDEX_HTML: &str = include_str!("../static/index.html");
+static TERMINAL_VIEWPORT_JS: &str = include_str!("../static/terminal-viewport.js");
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -38,13 +40,13 @@ pub async fn run_server(mut port: u16, bus: EventBus, token: Option<String>) -> 
     loop {
         let (stream, _) = listener.accept().await?;
         let io = TokioIo::new(stream);
-        let bus = bus.clone_inner();
+        let bus = bus.clone();
         let token = token.clone();
         let http = http.clone();
 
         tokio::spawn(async move {
             let service = service_fn(move |req| {
-                let bus = bus.clone_inner();
+                let bus = bus.clone();
                 let token = token.clone();
                 async move {
                     match handle_request(req, bus, token).await {
@@ -109,7 +111,13 @@ async fn handle_request(
 
         Ok(response)
     } else {
-        Ok(Response::new(Full::new(Bytes::from(INDEX_HTML))))
+        let (content_type, body) = match req.uri().path() {
+            "/ui/terminal-viewport.js" => ("text/javascript; charset=utf-8", TERMINAL_VIEWPORT_JS),
+            _ => ("text/html; charset=utf-8", INDEX_HTML),
+        };
+        Ok(Response::builder()
+            .header(hyper::header::CONTENT_TYPE, content_type)
+            .body(Full::new(Bytes::from(body)))?)
     }
 }
 
@@ -118,92 +126,49 @@ async fn handle_websocket(
     bus: EventBus,
     last_seq: Option<u64>,
 ) -> Result<()> {
-    let mut ws = websocket.await?;
-
-    let mut output_rx = bus.subscribe_output();
-    let input_sender = bus.input_sender();
-    let mut resize_rx = bus.subscribe_resize();
-
-    if let Some((rows, cols)) = bus.current_size() {
-        let msg = protocol::Message::resize(rows, cols).encode();
-        ws.send(Message::binary(msg)).await?;
-    }
-
-    let last = last_seq.unwrap_or(0);
-    let (full, replay_events) = bus.output_replay_from(last);
-
-    let replay_mode = protocol::Message::replay_mode(full);
-    ws.send(Message::binary(replay_mode.encode())).await?;
-
-    let replay_mark = replay_events.last().map(|e| e.seq).unwrap_or(0);
-    for event in &replay_events {
-        let msg = protocol::Message::output(event.seq, event.data.clone()).encode();
-        ws.send(Message::binary(msg)).await?;
-    }
-
-    let replay_end = protocol::Message {
-        msg_type: protocol::MessageType::ReplayEnd,
-        payload: Vec::new(),
-    };
-    ws.send(Message::binary(replay_end.encode())).await?;
-
-    loop {
-        match output_rx.try_recv() {
-            Ok(event) if event.seq <= replay_mark => continue,
-            Ok(event) => {
-                let msg = protocol::Message::output(event.seq, event.data).encode();
-                ws.send(Message::binary(msg)).await?;
-            }
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => break,
-            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
-        }
-    }
-
-    let (mut ws_sink, mut ws_stream) = ws.split();
-    let output_handle = tokio::spawn(async move {
+    let (mut sink, mut incoming) = websocket.await?.split();
+    let frames = terminal_frames(&bus, last_seq.unwrap_or(0));
+    let pong = tokio::sync::Notify::new();
+    let output = async {
+        tokio::pin!(frames);
         loop {
-            tokio::select! {
-                Ok(data) = output_rx.recv() => {
-                    let msg = protocol::Message::output(data.seq, data.data).encode();
-                    if ws_sink.send(Message::binary(msg)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok((rows, cols)) = resize_rx.recv() => {
-                    let msg = protocol::Message::resize(rows, cols).encode();
-                    if ws_sink.send(Message::binary(msg)).await.is_err() {
-                        break;
-                    }
-                }
-                else => break,
-            }
+            let bytes = tokio::select! {
+                frame = frames.try_next() => match frame? {
+                    Some(frame) => frame.encode(),
+                    None => break,
+                },
+                _ = pong.notified() => vec![protocol::MessageType::Pong as u8],
+            };
+            sink.send(Message::binary(bytes)).await?;
         }
-    });
-
-    while let Some(msg) = ws_stream.next().await {
-        match msg {
-            Ok(Message::Binary(data)) => {
-                if let Some(proto_msg) = protocol::Message::decode(&data) {
-                    match proto_msg.msg_type {
-                        protocol::MessageType::Input => {
-                            let _ = input_sender.send(proto_msg.payload).await;
-                        }
-                        protocol::MessageType::Resize => {
-                            if let Some((rows, cols)) = proto_msg.parse_resize() {
-                                bus.send_resize(rows, cols);
+        Ok(())
+    };
+    let input = async {
+        let sender = bus.input_sender();
+        while let Some(msg) = incoming.next().await {
+            match msg? {
+                Message::Binary(data) => {
+                    if let Some(frame) = protocol::Message::decode(&data) {
+                        match frame.msg_type {
+                            protocol::MessageType::Input => sender.send(frame.payload).await?,
+                            protocol::MessageType::Ping => pong.notify_one(),
+                            protocol::MessageType::Resize => {
+                                if let Some((rows, cols)) = frame.parse_resize() {
+                                    bus.send_resize(rows, cols);
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
+                Message::Close(_) => break,
+                _ => {}
             }
-            Ok(Message::Close(_)) => break,
-            Ok(Message::Ping(_)) => {}
-            _ => {}
         }
+        Ok(())
+    };
+    tokio::select! {
+        result = output => result,
+        result = input => result,
     }
-
-    output_handle.abort();
-    Ok(())
 }

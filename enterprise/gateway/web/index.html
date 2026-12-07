@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>企业网关 · my-cc</title>
+  <link rel="stylesheet" href="/ui/portal.css">
+</head>
+<body>
+  <header class="masthead"><div class="bar"><a href="/" class="brand"><span class="mark">›_</span><b>my-cc</b><span class="brand-rule"></span>企业网关</a>
+    <nav><button id="logout" hidden>退出登录</button></nav></div></header>
+  <main>
+    <section id="login-view" class="page" hidden><div class="login-column" style="max-width:28rem">
+      <h1>登录企业网关</h1><form id="login-form"><label for="personal-key">个人密钥</label>
+        <div class="key-wrap"><input type="password" id="personal-key" required autocomplete="current-password" autocapitalize="none" spellcheck="false"></div>
+        <p class="error" id="login-error" role="alert"></p><button class="primary enter">登录网关 <span>→</span></button>
+        <select id="recovery-process" aria-label="选择要找回扫码链接的终端" hidden></select>
+        <button class="link" id="recover-scan" type="submit">找回扫码链接</button></form></div></section>
+    <section id="list-view" class="page" hidden><div class="page-heading"><div><h1>我的进程</h1><p id="summary" class="intro"></p></div></div><div id="device-list"></div></section>
+    <section id="terminal-view" aria-labelledby="terminal-title" hidden><h1 id="terminal-title" class="sr-only"></h1>
+      <div class="terminal-top"><a class="workbench-back link" href="/" aria-label="返回我的进程"><span>←</span><span>我的进程</span></a>
+        <nav id="session-strip" aria-label="在线终端会话"></nav>
+        <label class="session-picker" id="session-picker" hidden><span><span class="picker-prefix">全部</span>会话 ▾</span><select id="session-select" aria-label="按设备选择会话"></select></label>
+      </div><div id="terminal-host"></div></section>
+    <section class="page" id="status-view"><p class="intro" role="status" id="status">正在连接网关…</p><a class="link" id="back" href="/" hidden>返回我的进程</a></section>
+  </main>
+  <script src="/ui/terminal-viewport.js"></script><script src="/ui/app.js"></script>
+</body></html>

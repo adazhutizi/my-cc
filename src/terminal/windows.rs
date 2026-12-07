@@ -1,4 +1,3 @@
-use tokio::task::JoinHandle;
 use tokio::time::{Duration, MissedTickBehavior};
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::System::Console::{
@@ -9,26 +8,37 @@ use crate::bus::EventBus;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-pub fn spawn_resize_watcher(bus: EventBus) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(POLL_INTERVAL);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-        let mut last = super::get_terminal_size();
-        loop {
-            interval.tick().await;
-            let cur = super::get_terminal_size();
-            if cur != last {
-                last = cur;
-                let (rows, cols) = cur;
-                bus.send_resize(rows, cols);
-            }
-        }
-    })
+#[cfg(feature = "client")]
+pub(super) fn cursor_position() -> Option<(u16, u16)> {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleScreenBufferInfo, CONSOLE_SCREEN_BUFFER_INFO, STD_OUTPUT_HANDLE,
+    };
+    let mut screen = CONSOLE_SCREEN_BUFFER_INFO::default();
+    if unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut screen) } == 0 {
+        return None;
+    }
+    // The Windows coordinates include scrollback. VT addresses the visible window, from 1.
+    let window = screen.srWindow;
+    let cursor = screen.dwCursorPosition;
+    let row = cursor.Y.clamp(window.Top, window.Bottom) - window.Top;
+    let col = cursor.X.clamp(window.Left, window.Right) - window.Left;
+    Some((row as u16 + 1, col as u16 + 1))
 }
 
-pub fn spawn_input_reader(input_sender: tokio::sync::mpsc::Sender<Vec<u8>>) -> JoinHandle<()> {
-    super::spawn_stdin_byte_reader(input_sender)
+pub(super) async fn watch_size(bus: &EventBus) {
+    let mut interval = tokio::time::interval(POLL_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    let mut last = super::get_terminal_size();
+    loop {
+        interval.tick().await;
+        let cur = super::get_terminal_size();
+        if cur != last {
+            last = cur;
+            let (rows, cols) = cur;
+            bus.send_resize(rows, cols);
+        }
+    }
 }
 
 pub struct InputModeGuard {

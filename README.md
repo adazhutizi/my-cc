@@ -1,6 +1,8 @@
 # my-cc
 
-Rust 终端代理程序。通过 PTY 代理运行任意终端程序（如 Claude Code、vim、htop），让本地终端和远程 Web 客户端实时同步操作。
+[English](README.en-US.md)
+
+`my-cc` 通过 PTY 运行 Claude Code、vim、htop 等终端程序，让本机和浏览器实时操作同一会话。个人模式可以从浏览器直连本机，企业模式让多台工作机通过同一个网关提供终端访问。
 
 ## 功能
 
@@ -11,11 +13,15 @@ Rust 终端代理程序。通过 PTY 代理运行任意终端程序（如 Claude
 - **窗口自适应** — 本地或 Web 端 resize 自动同步
 - **等比缩放** — Web 端按实际浏览器宽度缩放终端画面，桌面和移动端一致
 - **移动端快捷键** — Web 端在移动设备显示 Esc、Tab、Shift+Tab、方向键、`/` 等常用操作按钮
-- **软键盘避让** — 移动端输入法弹出时，底部状态栏和快捷键栏自动上移，避免被遮挡
+- **软键盘避让** — 移动端输入法弹出时，终端和快捷键栏适应键盘上方的可用空间
 - **Token 认证** — 可选的 WebSocket 连接认证
 - **自动重连** — Web 客户端断线后指数退避重试
+
 ![实机演示](docs/imgs/demo.png)
+
 ## 快速开始
+
+在仓库根目录运行 `cargo install --locked --path .` 安装客户端 `my-cc`。
 
 ```bash
 # 构建
@@ -34,9 +40,36 @@ my-cc --port 9090 --token mysecret
 my-cc -- vim /path/to/file
 ```
 
-浏览器打开 `http://localhost:8080` 即可看到同步的终端画面。
+个人模式下，浏览器打开 `http://localhost:8080` 即可看到同步的终端画面。
 
 使用 token 时需带上查询参数：`http://localhost:8080?token=mysecret`
+
+## 启动模式
+
+`my-cc` 每次启动只选择一种模式。命令行 `--mode` 优先，其次读取客户端 TOML 顶层的 `mode`。没有配置文件或省略 `mode` 时使用个人模式，即使文件中已保存网关地址和密钥。
+
+```sh
+my-cc --mode personal
+my-cc --mode enterprise --config gateway.toml
+```
+
+个人模式启动本机 Web 服务。企业模式下，工作机主动连接网关，手机和浏览器通过网关访问终端。要让 `my-cc` 默认使用企业模式，将以下内容保存为客户端的 `gateway.toml`，其中地址和个人密钥由网关管理员提供。
+
+```toml
+mode = "enterprise"
+gateway_url = "http://gateway.example.com:8080"
+personal_key = "<管理员签发的个人密钥>"
+```
+
+Windows 默认读取 `%APPDATA%\my-cc\gateway.toml`。macOS 和 Linux 默认读取 `~/.config/my-cc/gateway.toml`，设置了 `XDG_CONFIG_HOME` 时使用该目录下的 `my-cc/gateway.toml`。`--config` 优先于环境变量 `MCC_CONFIG`，两者都可覆盖默认路径。
+
+### 手机扫码和会话切换
+
+- **打开和收藏。** 企业模式启动时，手机扫描本机终端显示的二维码即可进入该进程。浏览器保留完整的 `/#scan/…` 地址，可以直接收藏。只要原进程在线且密钥有效，即使浏览器丢失登录状态，重新打开书签也能进入。持有完整链接的人同样能操作该终端。
+- **找回原链接。** 如果手机只剩旧的进程地址或网关登录页，输入启动该终端的个人密钥，点「找回扫码链接」。有多个在线终端时按提示选择。也可以在电脑上另开一个普通终端运行 `my-cc --qr`，再次显示原二维码。
+- **切换终端。** 用个人密钥登录网关首页，可以查看自己在各台设备上的进程。手机上的会话栏位于底部状态栏上方，按终端标题切换。弹出键盘或进入阅读模式时，会话栏自动隐藏。
+
+管理员可以用 Node.js 24+ 和 pnpm 运行网关，也可以使用仓库的 Dockerfile 部署单个 HTTP 网关容器。单实例把运行状态保存在内存中，多实例可接入 Redis。[企业网关运行指南](enterprise/README.md) · [Docker 部署](enterprise/README.md#docker)
 
 ## CLI 参数
 
@@ -44,10 +77,15 @@ my-cc -- vim /path/to/file
 |------|--------|------|
 | `command` | `$SHELL`（Windows 为 `powershell`） | 要代理运行的命令 |
 | `args...` | 无 | 命令参数（`--` 后传入） |
-| `--port` | `8080` | Web 服务端口 |
-| `--token` | 无 | WebSocket 连接认证 token |
+| `--mode` | 配置中的 `mode`，缺省为 `personal` | 本次使用 `personal` 或 `enterprise` |
+| `--config` | `MCC_CONFIG` 或用户配置目录下的 `my-cc/gateway.toml` | 客户端配置文件路径 |
+| `--qr` | 关闭 | 显示已在线企业终端的二维码，可与 `--config` 一起使用 |
+| `--port` | `8080` | 个人模式的 Web 服务端口 |
+| `--token` | 无 | 个人模式的 WebSocket 连接认证 token |
 
 ## 架构
+
+个人模式的连接方式如下。企业模式复用同一套 PTY 和浏览器终端页面，通过网关转发终端流。[网关架构与通信协议](enterprise/architecture.md)
 
 ```
                     ┌──────────────────┐
@@ -125,7 +163,7 @@ Web 端不会根据浏览器宽度改变 PTY 的逻辑列数，而是保持服�
 - 上下左右方向键
 - 半角/全角切换，符号键提供全角变体（`／`、`！`、`＠`、`＃`、`。`、`，`）
 
-这些按钮不会改变后端协议，本质上仍通过 WebSocket 向 PTY 发送普通输入字节或终端控制序列。输入法弹出时，前端会根据浏览器可视视口调整底部间距，让快捷键栏和状态栏保持在软键盘上方。
+这些按钮通过 WebSocket 向 PTY 发送普通输入字节或终端控制序列。输入法弹出时，前端根据浏览器可视区域调整布局，使快捷键栏保持可用。
 
 ## 项目结构
 
@@ -136,15 +174,21 @@ src/
 ├── protocol.rs    # 二进制消息协议编解码
 ├── bus.rs         # 事件总线
 ├── pty.rs         # PTY 管理
+├── session.rs     # 两种模式共用的终端会话和回放
+├── client/        # 启动模式、网关连接和二维码
 ├── terminal/      # 本地终端控制
 │   ├── mod.rs     # raw mode、本地终端转发
 │   ├── unix.rs    # SIGWINCH 监听窗口变化
 │   └── windows.rs # 轮询检测窗口变化，启用 Windows VT input
 └── server.rs      # HTTP + WebSocket 服务
 static/
-└── index.html     # xterm.js 前端（编译时嵌入）
+├── index.html     # 两种模式共用的 xterm.js 页面
+└── terminal-viewport.js  # 移动端键盘和视口布局
+enterprise/gateway/       # Node.js 网关和进程列表页面
+deploy/gateway/           # 网关 Dockerfile
 tests/
 ├── ime_input.html # 浏览器输入法回归测试
+├── linked.rs      # 真实 PTY 与网关联调
 ├── test_protocol.rs
 └── test_bus.rs
 ```
@@ -157,9 +201,6 @@ cargo test
 
 # 开发模式运行
 cargo run -- /bin/sh
-
-# 查看日志
-RUST_LOG=debug cargo run -- claude
 ```
 
 要运行浏览器输入法回归测试，在仓库根目录执行 `python -m http.server 8000 --bind 127.0.0.1`，然后打开 `http://127.0.0.1:8000/tests/ime_input.html`。页面显示 `PASS` 表示听写、改词、退格和组字用例全部通过。

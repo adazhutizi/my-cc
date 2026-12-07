@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -77,8 +77,7 @@ impl PtyProcess {
 
     pub fn start_reader(&self, bus: &EventBus, shutdown: oneshot::Sender<()>) -> Result<()> {
         let mut reader = self.master.lock().unwrap().try_clone_reader()?;
-        let sender = bus.output_sender_clone();
-        let bus = bus.clone_inner();
+        let bus = bus.clone();
 
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -86,8 +85,7 @@ impl PtyProcess {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let event = bus.record_output(&buf[..n]);
-                        let _ = sender.send(event);
+                        bus.send_output(&buf[..n]);
                     }
                     Err(_) => break,
                 }
@@ -104,7 +102,7 @@ impl PtyProcess {
             .lock()
             .unwrap()
             .take()
-            .expect("child exit watcher already started");
+            .context("child exit watcher already started")?;
 
         std::thread::spawn(move || {
             if let Err(e) = child.wait() {
@@ -116,13 +114,8 @@ impl PtyProcess {
         Ok(())
     }
 
-    pub fn start_writer(&self, input_rx: mpsc::Receiver<Vec<u8>>) {
-        let writer = self
-            .master
-            .lock()
-            .unwrap()
-            .take_writer()
-            .expect("take PTY writer");
+    pub fn start_writer(&self, input_rx: mpsc::Receiver<Vec<u8>>) -> Result<()> {
+        let writer = self.master.lock().unwrap().take_writer()?;
         let writer = Arc::new(Mutex::new(writer));
 
         std::thread::spawn(move || {
@@ -135,6 +128,7 @@ impl PtyProcess {
                 }
             }
         });
+        Ok(())
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {

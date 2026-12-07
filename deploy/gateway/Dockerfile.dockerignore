@@ -1,0 +1,11 @@
+**
+!enterprise/
+!enterprise/gateway/
+!enterprise/gateway/*.mjs
+!enterprise/gateway/package.json
+!enterprise/gateway/pnpm-lock.yaml
+!enterprise/gateway/web/
+!enterprise/gateway/web/**
+!static/
+!static/index.html
+!static/terminal-viewport.js
