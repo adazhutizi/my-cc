@@ -149,7 +149,9 @@ The Web client does not change the PTY's logical columns based on browser width.
 
 ### Mobile Operations
 
-Swipe vertically with one finger to browse a shell's scrollback. When a full-screen program handles mouse wheel input, the same gesture sends wheel events to that program.
+In a regular shell, the browser and the terminal on your computer receive the same output and keep independent scroll positions. You can swipe up or down with one finger to read earlier output on your phone while the computer continues to show new output. Scroll back to the bottom on your phone to catch up. This works the same way in personal and enterprise modes.
+
+When a full-screen program handles the mouse wheel, swiping vertically on your phone sends wheel input to the running program. If the program changes pages or redraws the screen, both terminals show the result.
 
 Tap **阅读模式** (Reading mode) at the far right of the status bar to enlarge the live terminal while preserving the server grid. Swipe horizontally to pan the local viewport. A slow vertical drag takes at least 40 pixels to trigger a scroll step. Fast swipes send a limited number of wheel events per touch update. Tap **返回终端** (Return to terminal) to restore the fitted view.
 
