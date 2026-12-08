@@ -80,6 +80,8 @@ On macOS and Linux, initialization and startup both use `~/.config/my-cc/gateway
 
 Administrators can run the gateway with Node.js 24+ and pnpm or start a single HTTP container with its defaults. The in-memory gateway groups terminals by personal key. Behind a reverse proxy, it reads the client IP and public address from forwarding headers automatically. Multiple instances can share state through Redis. [Gateway setup guide](enterprise/README.md) · [Docker deployment](enterprise/README.md#docker)
 
+By default, any source IP can register up to 20 online terminals at a time. Set `GATEWAY_REGISTRATION_IP_ALLOWLIST` to restrict registration to specific IPv4 or IPv6 networks, and `GATEWAY_MAX_SESSIONS_PER_IP` to change the limit. Terminals behind the same public IP share the limit across personal keys. Phones can still scan a QR code from outside the allowlist, and browser tabs do not count toward the limit. [Registration settings and example](enterprise/README.md#终端注册来源与并发数)
+
 ## CLI Arguments
 
 | Argument | Default | Description |

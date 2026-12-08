@@ -1,5 +1,5 @@
 import Redis from 'ioredis';
-import { keyIdentity, matchesProcess, processId, validId } from './config.mjs';
+import { DEFAULT_MAX_SESSIONS_PER_IP, keyIdentity, matchesProcess, processId, validId } from './config.mjs';
 
 export const LEASE = 45, HISTORY = 86400;
 const encode = JSON.stringify;
@@ -147,18 +147,31 @@ export class Store {
   }
   // A superseded connection must never update or remove its replacement.
   // Update the process and its lookup indexes under the same generation check.
-  async process(record, { expect = '', remove = false } = {}) {
+  async process(record, { expect = '', remove = false, maxPerIp = DEFAULT_MAX_SESSIONS_PER_IP } = {}) {
     const k = 'process:' + record.id;
     const sessionsKey = 'scan-sessions:' + record.id;
     const scanKey = record.scanHash && 'scan:' + record.scanHash;
     const aliases = record.aliases ?? [];
     const scanGrant = { key: record.key, scope: record.id };
-    const scanTtl = remove ? 0 : Math.max(0, record.lease - Date.now());
+    const now = Date.now();
+    const scanTtl = remove ? 0 : Math.max(0, record.lease - now);
+    const ip = record.registrationIp;
     if (!this.redis) {
       const old = this.local(k);
       if (old && old.key !== record.key) return false;
       if (expect && old?.generation !== expect) return false;
       if (old?.aliases?.some(prior => !aliases.some(a => a.id === prior.id))) return false;
+      if (ip && scanTtl) {
+        const index = 'registration-ip:' + ip;
+        const leases = this.local(index) ?? new Map();
+        for (const [id, until] of leases) if (until <= now) leases.delete(id);
+        if (!leases.has(record.id) && leases.size >= maxPerIp) return false;
+        leases.set(record.id, record.lease);
+        this.entries.set(index, { value: leases, until: now + LEASE * 1000 });
+      }
+      if (old?.registrationIp && (!scanTtl || old.registrationIp !== ip)) {
+        this.local('registration-ip:' + old.registrationIp)?.delete(record.id);
+      }
       if (remove) this.entries.delete(k);
       else this.entries.set(k, { value: { ...record }, until: Date.now() + HISTORY * 1000 });
       if (remove) this.entries.delete(sessionsKey);
@@ -196,10 +209,25 @@ export class Store {
       local old = raw and cjson.decode(raw)
       if old and old.key ~= ARGV[10] then return 0 end
       if ARGV[1] ~= '' and (not old or old.generation ~= ARGV[1]) then return 0 end
+      local incoming = cjson.decode(ARGV[4])
       if old and old.aliases and ARGV[1] == '' then
         local included = {}
-        for _,a in ipairs(cjson.decode(ARGV[4]).aliases or {}) do included[a.id] = true end
+        for _,a in ipairs(incoming.aliases or {}) do included[a.id] = true end
         for _,a in ipairs(old.aliases) do if not included[a.id] then return 0 end end
+      end
+      local ip = incoming.registrationIp
+      local ttl = tonumber(ARGV[8])
+      if ip and ttl > 0 then
+        local index = ARGV[12] .. ip
+        local clock = redis.call('TIME')
+        local ms = tonumber(clock[1])*1000 + math.floor(tonumber(clock[2])/1000)
+        redis.call('ZREMRANGEBYSCORE',index,'-inf',ms)
+        if not redis.call('ZSCORE',index,ARGV[3]) and redis.call('ZCARD',index) >= tonumber(ARGV[13]) then return 0 end
+        redis.call('ZADD',index,ms+ttl,ARGV[3])
+        redis.call('EXPIRE',index,ARGV[14])
+      end
+      if old and old.registrationIp and (ttl == 0 or old.registrationIp ~= ip) then
+        redis.call('ZREM',ARGV[12] .. old.registrationIp,ARGV[3])
       end
       if ARGV[2] == '1' then
         redis.call('DEL',KEYS[1],KEYS[3])
@@ -236,7 +264,8 @@ export class Store {
         end
       end
       return 1`, keys.length, ...keys, expect, remove ? 1 : 0, record.id, encode({ ...record, owner }),
-    HISTORY, Date.now() + HISTORY * 1000, Date.now(), scanTtl, encode({ ...scanGrant, owner }), record.key, scanKey ? 1 : 0);
+    HISTORY, now + HISTORY * 1000, now, scanTtl, encode({ ...scanGrant, owner }), record.key, scanKey ? 1 : 0,
+    this.prefix + 'registration-ip:', maxPerIp, LEASE);
   }
   async findProcess({ key }, id) {
     const p = await this.get('process:' + id);

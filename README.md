@@ -78,6 +78,8 @@ macOS 和 Linux 上，`--init` 和后续启动默认使用 `~/.config/my-cc/gate
 
 管理员可以用 Node.js 24+ 和 pnpm 运行网关，也可以直接启动一个 HTTP 网关容器。单实例零配置运行，按个人密钥隔离终端，运行状态保存在内存中。使用反向代理时，网关自动从转发头读取客户端 IP 和外部访问地址。多实例可接入 Redis。[企业网关运行指南](enterprise/README.md) · [Docker 部署](enterprise/README.md#docker)
 
+网关默认允许所有来源 IP 注册终端，每个 IP 最多同时注册 20 个在线终端。可用 `GATEWAY_REGISTRATION_IP_ALLOWLIST` 指定允许注册的 IPv4 或 IPv6 网段，用 `GATEWAY_MAX_SESSIONS_PER_IP` 调整上限。同一出口 IP 下的不同密钥共享名额。手机可从名单外扫码访问，浏览器页签不占名额。[注册限制与配置示例](enterprise/README.md#终端注册来源与并发数)
+
 ## CLI 参数
 
 | 参数 | 默认值 | 说明 |

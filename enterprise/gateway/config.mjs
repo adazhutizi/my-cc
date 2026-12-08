@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { BlockList, isIP, SocketAddress } from 'node:net';
 import { parse } from 'smol-toml';
 
 export const digest = text => createHash('sha256').update(text).digest('hex');
@@ -16,6 +17,7 @@ export function tabSessionValue(id, proof) {
 export const secret = (bytes = 32) => randomBytes(bytes).toString('base64url');
 export const now = () => Math.floor(Date.now() / 1000);
 export const validId = id => typeof id === 'string' && /^[a-zA-Z0-9_.-]{1,96}$/.test(id);
+export const DEFAULT_MAX_SESSIONS_PER_IP = 20;
 export const online = record => record && record.lease > Date.now();
 export const display = text => typeof text === 'string'
   ? Array.from(text.replace(/[\p{Cc}\p{Cf}]/gu, '')).slice(0, 128).join('').trim() : '';
@@ -33,6 +35,33 @@ export function processId(namespace, instance) {
 function jsonSetting(env, name) {
   try { return JSON.parse(env[name]); }
   catch { throw new Error(name + ' 必须是有效的 JSON'); }
+}
+
+function registrationNetworks(value) {
+  if (value === undefined) return;
+  const entries = typeof value === 'string' ? (value.trim() ? value.split(',') : []) : value;
+  if (!Array.isArray(entries)) throw Error('registration_ip_allowlist 必须是 IP 或 CIDR 列表');
+  const networks = { 4: new BlockList(), 6: new BlockList() };
+  for (const entry of entries) {
+    const parts = typeof entry === 'string' && /^([^/%\s]+)(?:\/(\d{1,3}))?$/.exec(entry.trim());
+    let address = parts?.[1], family = isIP(address);
+    const width = family === 4 ? 32 : 128;
+    let prefix = parts?.[2] === undefined ? width : Number(parts[2]);
+    if (!family || prefix > width) throw Error('registration_ip_allowlist 包含无效的 IP 或 CIDR');
+    if (family === 6 && prefix >= 96) {
+      const normalized = new SocketAddress({ address, family: 'ipv6' }).address;
+      if (normalized.startsWith('::ffff:') && isIP(normalized.slice(7)) === 4) {
+        address = normalized.slice(7); family = 4; prefix -= 96;
+      }
+    }
+    networks[family].addSubnet(address, prefix, family === 4 ? 'ipv4' : 'ipv6');
+  }
+  return networks;
+}
+
+export function allowsRegistrationIp(cfg, ip) {
+  const family = isIP(ip);
+  return !!family && (!cfg.registrationNetworks || cfg.registrationNetworks[family].check(ip, family === 4 ? 'ipv4' : 'ipv6'));
 }
 
 function environmentConfig(env) {
@@ -59,6 +88,13 @@ export function loadConfig(file, env = process.env) {
   // Existing allowlists (including an empty one) keep their previous admission policy.
   const registration = doc.registration ?? (file || doc.credentials !== undefined ? 'listed' : 'open');
   if (!['open', 'listed'].includes(registration)) throw new Error('registration 必须是 open 或 listed');
+  const networks = registrationNetworks(env.GATEWAY_REGISTRATION_IP_ALLOWLIST ?? doc.registration_ip_allowlist);
+  const limit = env.GATEWAY_MAX_SESSIONS_PER_IP ?? doc.max_sessions_per_ip ?? DEFAULT_MAX_SESSIONS_PER_IP;
+  const maxSessionsPerIp = Number(limit);
+  if (!['number', 'string'].includes(typeof limit) || !/^\d+$/.test(String(limit)) ||
+      !Number.isSafeInteger(maxSessionsPerIp) || maxSessionsPerIp < 1) {
+    throw Error('max_sessions_per_ip 必须是正整数');
+  }
   if (!Number.isSafeInteger(doc.revision) || doc.revision < 1) throw new Error('缺少正整数 revision');
   const { credentials = [], ...settings } = doc;
   if (!Array.isArray(credentials)) throw new Error('凭据配置必须是包含 sha256 的数组');
@@ -76,14 +112,17 @@ export function loadConfig(file, env = process.env) {
   }
   const policyDigest = entries => digest((registration === 'open' ? 'open\0' : '') +
     JSON.stringify(entries.sort(([a], [b]) => a.localeCompare(b))));
-  const fingerprint = policyDigest([...keys]);
+  const credentialFingerprint = policyDigest([...keys]);
+  const rules = networks && [...new Set([...networks[4].rules, ...networks[6].rules])].sort();
+  const defaultAdmission = !networks && maxSessionsPerIp === DEFAULT_MAX_SESSIONS_PER_IP;
+  const fingerprint = defaultAdmission ? credentialFingerprint : digest(JSON.stringify([credentialFingerprint, rules, maxSessionsPerIp]));
   const legacyFingerprints = [];
-  if (keys.size && legacyEntries.length === keys.size) {
+  if (defaultAdmission && keys.size && legacyEntries.length === keys.size) {
     const previous = policyDigest(legacyEntries);
     legacyFingerprints.push(previous);
     if (new Set(legacyNames.values()).size < keys.size) legacyFingerprints.push(digest('my-cc/key-isolation/v1\0' + previous));
   }
-  return { ...settings, registration, keys, fingerprint, legacyNames, legacyFingerprints };
+  return { ...settings, registration, registrationNetworks: networks, maxSessionsPerIp, keys, fingerprint, legacyNames, legacyFingerprints };
 }
 
 export function allowsKey(cfg, hash) {

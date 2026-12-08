@@ -6,7 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { LEASE, Store } from './store.mjs';
-import { allowsKey, digest, secret, now, online, loadConfig, keyIdentity, matchesProcess, matchesRestore, validId, publicProcess, scanRestoreToken, scanTicket, tabResumeProof, tabSessionValue } from './config.mjs';
+import { allowsKey, allowsRegistrationIp, digest, secret, now, online, loadConfig, keyIdentity, matchesProcess, matchesRestore, validId, publicProcess, scanRestoreToken, scanTicket, tabResumeProof, tabSessionValue } from './config.mjs';
 import { acceptAgent, localTerminal, remoteTerminal, heartbeat } from './transport.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -334,16 +334,19 @@ export function createGateway(file, redisUrl, env = process.env) {
     });
   }
   const store = new Store(redisUrl, cfg.namespace || 'my-cc');
-  const ctx = { store, node, nodeInstance, agents, valid, audit, legacyName: key => cfg.legacyNames.get(key) };
+  const ctx = { store, node, nodeInstance, agents, valid, audit, legacyName: key => cfg.legacyNames.get(key),
+    allowsIp: ip => allowsRegistrationIp(cfg, ip), get maxPerIp() { return cfg.maxSessionsPerIp; } };
   async function upgrade(req, socket, head, peerRequest) {
     const url = new URL(req.url, 'http://localhost');
     await ready();
     if (!peerRequest && url.pathname === '/agent') {
       if (req.headers.origin) throw fail(403, '启动器连接无效');
+      const ip = clientIp(req);
+      if (!ctx.allowsIp(ip)) throw fail(403, '该 IP 不允许注册终端');
       const personalKey = /^Bearer (.+)$/.exec(req.headers.authorization || '')?.[1];
       const g = credential(personalKey);
-      if (!g) { await limit('agent:' + clientIp(req), 60); throw fail(401, '凭据无效'); }
-      return wss.handleUpgrade(req, socket, head, ws => acceptAgent(ctx, ws, g, personalKey));
+      if (!g) { await limit('agent:' + ip, 60); throw fail(401, '凭据无效'); }
+      return wss.handleUpgrade(req, socket, head, ws => acceptAgent(ctx, ws, g, personalKey, ip));
     }
     if (peerRequest) {
       // Only the mTLS listener accepts the public cookie scheme selected by another node.
@@ -430,7 +433,8 @@ export function createGateway(file, redisUrl, env = process.env) {
       if (file) {
         const fresh = loadConfig(file);
         if (fresh.revision < cfg.revision || (fresh.revision === cfg.revision && fresh.fingerprint !== cfg.fingerprint)) throw Error();
-        cfg = { ...initial, registration: fresh.registration, keys: fresh.keys, revision: fresh.revision,
+        cfg = { ...initial, registration: fresh.registration, registrationNetworks: fresh.registrationNetworks,
+          maxSessionsPerIp: fresh.maxSessionsPerIp, keys: fresh.keys, revision: fresh.revision,
           fingerprint: fresh.fingerprint, legacyNames: fresh.legacyNames, legacyFingerprints: fresh.legacyFingerprints };
       }
       if (!await store.revision(cfg.revision, cfg.fingerprint, cfg.legacyFingerprints)) throw Error('凭据配置尚未同步');
@@ -442,7 +446,7 @@ export function createGateway(file, redisUrl, env = process.env) {
       authOK = true;
       await Promise.all([...agents].map(async ([id, agent]) => {
         const record = await store.get('process:' + id);
-        if (!canAccess(agent.grant, record) || record.generation !== agent.generation) agent.ws.terminate();
+        if (!canAccess(agent.grant, record) || record.generation !== agent.generation || !ctx.allowsIp(record.registrationIp)) agent.ws.terminate();
       }));
       await Promise.all([...browsers].map(async ([ws, b]) => {
         const [grant, p] = await Promise.all([browserGrant(b.ref), store.get('process:' + b.id)]);

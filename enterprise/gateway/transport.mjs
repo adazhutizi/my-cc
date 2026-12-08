@@ -15,7 +15,7 @@ const stop = (ws, code = 1013) => {
   else if (ws.readyState === WebSocket.CONNECTING) ws.terminate();
 };
 
-export function acceptAgent(ctx, ws, grant, personalKey) {
+export function acceptAgent(ctx, ws, grant, personalKey, ip) {
   const streams = new Map();
   let p, active = false, registering = false, ended = false, lastPing = Date.now(), lastTitle = 0;
   let task = Promise.resolve();
@@ -23,7 +23,7 @@ export function acceptAgent(ctx, ws, grant, personalKey) {
     task = task.then(work).catch(() => ws.terminate());
   }
   function owned(update) {
-    return ctx.store.process(update, { expect: p.generation }).then(ok => { if (!ok) ws.terminate(); });
+    return ctx.store.process(update, { expect: p.generation, maxPerIp: ctx.maxPerIp }).then(ok => { if (!ok) ws.terminate(); });
   }
   const timer = setInterval(() => {
     if (!active && Date.now() - lastPing > 8000 || Date.now() - lastPing > LEASE * 1000) ws.terminate();
@@ -52,16 +52,17 @@ export function acceptAgent(ctx, ws, grant, personalKey) {
         typeof m.device === 'string' && typeof m.program === 'string' && Number.isSafeInteger(m.started)) {
       registering = true;
       serial(async () => {
-        if (!ctx.valid(grant)) return stop(ws, 1008);
+        if (!ctx.valid(grant) || !ctx.allowsIp(ip)) return stop(ws, 1008);
         const id = processId(keyIdentity(grant.key), m.instance);
         const previous = await ctx.store.previousProcessIds(grant.key, m.instance, id, ctx.legacyName(grant.key));
         const aliases = previous.map(id => ({ id, restoreHash: digest(scanRestoreToken(scanTicket(personalKey, id))) }));
         const ticket = scanTicket(personalKey, id);
         p = { id, key: grant.key, ...(aliases.length && { aliases }), scanHash: digest(ticket), restoreHash: digest(scanRestoreToken(ticket)),
-          node: ctx.node, nodeInstance: ctx.nodeInstance, generation: secret(16), device: display(m.device),
+          node: ctx.node, nodeInstance: ctx.nodeInstance, generation: secret(16), registrationIp: ip, device: display(m.device),
           program: display(m.program), title: display(m.title), started: m.started, lease: Date.now() + LEASE * 1000 };
         channel.generation = p.generation;
-        if (ws.readyState !== WebSocket.OPEN || !ctx.valid(grant) || !await ctx.store.process(p)) return ws.terminate();
+        if (ws.readyState !== WebSocket.OPEN || !ctx.valid(grant) || !ctx.allowsIp(ip)) return ws.terminate();
+        if (!await ctx.store.process(p, { maxPerIp: ctx.maxPerIp })) return stop(ws, 1013);
         if (ws.readyState !== WebSocket.OPEN) return;
         if ((await ctx.store.get('process:' + p.id))?.generation !== p.generation) return ws.terminate();
         if (ws.readyState !== WebSocket.OPEN) return;

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 import Redis from 'ioredis';
 import { createGateway } from '../server.mjs';
-import { allowsKey, digest, keyIdentity, loadConfig, processId, scanRestoreToken, scanTicket, secret } from '../config.mjs';
+import { allowsKey, allowsRegistrationIp, digest, keyIdentity, loadConfig, processId, scanRestoreToken, scanTicket, secret } from '../config.mjs';
 import { LEASE, Store } from '../store.mjs';
 
 async function freePort() {
@@ -37,6 +37,98 @@ async function request(base, path, method, body, cookie, source = base) {
     body: body ? JSON.stringify(body) : undefined, redirect: 'manual' });
 }
 const cookieOf = res => res.headers.getSetCookie().map(c => c.split(';')[0]).join('; ');
+
+test('注册网段和每 IP 并发配置支持环境变量与 TOML', async t => {
+  const base = loadConfig(undefined, {});
+  assert.equal(base.maxSessionsPerIp, 20);
+  assert.ok(allowsRegistrationIp(base, '192.0.2.1'));
+  const networks = ['192.0.2.24/30', '2001:db8::/64', '198.51.100.1', '::ffff:203.0.113.0/120'];
+  const cfg = loadConfig(undefined, { GATEWAY_REGISTRATION_IP_ALLOWLIST: networks.join(', '), GATEWAY_MAX_SESSIONS_PER_IP: '3' });
+  const dir = await mkdtemp(join(tmpdir(), 'mcc-ip-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'config.toml');
+  await writeFile(path, 'registration="open"\nrevision=1\nmax_sessions_per_ip=3\nregistration_ip_allowlist=' + JSON.stringify(networks.toReversed()));
+  const file = loadConfig(path, {});
+  assert.equal(file.fingerprint, cfg.fingerprint);
+  assert.notEqual(file.fingerprint, base.fingerprint);
+  for (const c of [cfg, file]) {
+    for (const ip of ['192.0.2.24', '192.0.2.27', '2001:db8::1', '198.51.100.1', '203.0.113.255']) assert.ok(allowsRegistrationIp(c, ip), ip);
+    for (const ip of ['192.0.2.23', '192.0.2.28', '2001:db8:0:1::', '198.51.100.2']) assert.ok(!allowsRegistrationIp(c, ip), ip);
+  }
+  for (const list of ['', '::/0']) assert.ok(!allowsRegistrationIp(loadConfig(undefined, { GATEWAY_REGISTRATION_IP_ALLOWLIST: list }), '192.0.2.1'));
+  for (const list of ['host.example', '192.0.2.1/33', '::1/129', '10.0.0.0/8,', '::1/-1']) {
+    assert.throws(() => loadConfig(undefined, { GATEWAY_REGISTRATION_IP_ALLOWLIST: list }), /allowlist/);
+  }
+  for (const limit of ['0', '-1', '1.5', '', 'text']) {
+    assert.throws(() => loadConfig(undefined, { GATEWAY_MAX_SESSIONS_PER_IP: limit }), /max_sessions_per_ip/);
+  }
+});
+
+for (const cluster of [false, true]) test((cluster ? 'Redis 多节点' : '内存网关') + '按注册来源限制在线终端数', {
+  skip: cluster && !(process.env.MCC_TEST_REDIS && process.env.MCC_TEST_PEM), timeout: 15000,
+}, async t => {
+  t.mock.method(console, 'info', () => {});
+  const env = { GATEWAY_HOST: '127.0.0.1', GATEWAY_REGISTRATION_IP_ALLOWLIST: '192.0.2.0/24,2001:db8::/64' };
+  const cap = cluster ? 2 : 20;
+  if (cluster) {
+    const pem = name => readFile(join(process.env.MCC_TEST_PEM, name + '.pem'), 'utf8');
+    Object.assign(env, { GATEWAY_MAX_SESSIONS_PER_IP: String(cap), GATEWAY_NAMESPACE: 'cap-' + secret(8),
+      GATEWAY_REDIS_URL: process.env.MCC_TEST_REDIS, GATEWAY_CLUSTER_CA: await pem('ca'),
+      GATEWAY_CLUSTER_CERT: await pem('cert'), GATEWAY_CLUSTER_KEY: await pem('key') });
+  }
+  const apps = [], clients = [], origins = [], keys = [secret(), secret()];
+  t.after(async () => {
+    for (const ws of clients) ws.terminate();
+    await Promise.all(apps.map(a => a.close()));
+  });
+  for (let i = 0; i < (cluster ? 2 : 1); i++) {
+    const app = createGateway(undefined, cluster ? env.GATEWAY_REDIS_URL : '', env);
+    apps.push(app);
+    const origin = 'http://127.0.0.1:' + (await app.listen(0, 0)).port;
+    await until(async () => (await request(origin, '/api/processes', 'GET')).status === 401);
+    origins.push(origin);
+  }
+  const agent = async (node, ip, index, keyIndex = 0) => {
+    const headers = { Authorization: 'Bearer ' + keys[keyIndex], ...ip };
+    const { ws } = await connect(origins[node].replace('http:', 'ws:') + '/agent', { headers });
+    clients.push(ws);
+    const result = new Promise(resolve => {
+      ws.once('message', buf => resolve(JSON.parse(buf)));
+      ws.once('close', code => resolve({ code }));
+    });
+    ws.send(JSON.stringify({ type: 'register', instance: index.toString(16).padStart(32, '0'), device: 'pc', program: 'shell', started: 1 }));
+    return { ...await result, index, keyIndex, ws };
+  };
+  const source = { 'X-Forwarded-For': '192.0.2.7, 127.0.0.1' };
+  const sameIp = { 'X-Real-IP': '::ffff:192.0.2.7' }, otherIp = { 'X-Real-IP': '[2001:db8::1]:8080' };
+  await assert.rejects(agent(0, {}, 1), /403/);
+  await assert.rejects(agent(0, { 'X-Forwarded-For': '203.0.113.1', ...sameIp }, 1), /403/);
+  const all = await Promise.all(Array.from({ length: cap + 1 }, (_, i) => agent(i % apps.length, i % 2 ? sameIp : source, i, i % 2)));
+  const accepted = all.filter(a => a.type === 'registered');
+  assert.equal(accepted.length, cap);
+  assert.equal(all.filter(a => a.code === 1013).length, 1);
+  const first = accepted[0], last = apps.length - 1;
+  // The same logical process can reconnect at capacity; its previous socket cannot free the new slot.
+  assert.equal((await agent(last, sameIp, first.index, first.keyIndex)).id, first.id);
+  first.ws.terminate();
+  assert.equal((await agent(0, source, 100)).code, 1013);
+  assert.equal((await agent(last, otherIp, 100)).type, 'registered');
+  // Moving the process to another address releases its old IP's slot.
+  const moved = await agent(0, otherIp, first.index, first.keyIndex);
+  assert.equal(moved.id, first.id);
+  const replacement = await agent(last, source, 101);
+  assert.equal(replacement.type, 'registered');
+  const login = await request(origins[0], '/api/session', 'POST', { key: keys[first.keyIndex] });
+  assert.equal(login.status, 200); // Browser at 127.0.0.1 is outside the registration allowlist.
+  const list = () => request(origins[0], '/api/processes', 'GET', null, cookieOf(login)).then(r => r.json());
+  const rows = (await list()).processes;
+  assert.ok(rows.some(p => p.id === moved.id));
+  assert.ok(rows.every(p => !('registrationIp' in p)));
+  moved.ws.terminate();
+  await until(async () => (await list()).processes.find(p => p.id === moved.id)?.online === false);
+  assert.equal((await agent(last, otherIp, 102)).type, 'registered');
+  assert.equal((await agent(last, source, 103)).code, 1013);
+});
 
 test('生成密钥无需用户名，名单只需要摘要', () => {
   const server = fileURLToPath(new URL('../server.mjs', import.meta.url));
@@ -164,6 +256,29 @@ test('默认按 XFF、X-Real-IP、TCP 对端识别客户端，同一代理后的
   assert.equal(await login(keys[0], { 'X-Forwarded-For': 'unknown', 'X-Real-IP': '2001:db8::1' }), 429);
   assert.equal(await login(keys[0], { 'X-Forwarded-For': '192.0.2.3:6789', 'X-Real-IP': '2001:db8::1' }), 200);
   assert.equal(await login(keys[0], {}), 200);
+});
+
+for (const redis of [false, true]) test((redis ? 'Redis' : '内存') + '注册名额随失联租约到期，旧心跳不能挤占新会话', {
+  skip: redis && !process.env.MCC_TEST_REDIS,
+}, async t => {
+  const store = new Store(redis ? process.env.MCC_TEST_REDIS : '', 'quota-lease-' + secret(8));
+  t.after(() => store.close());
+  if (store.redis) await once(store.redis, 'ready');
+  const options = { maxPerIp: 1 };
+  const make = (id, ip, ttl) => ({ id, key: digest('test'), generation: id, registrationIp: ip, lease: Date.now() + ttl });
+  const a = make('a', '192.0.2.1', 500), b = make('b', '192.0.2.2', 5000);
+  assert.ok(await store.process(a, options));
+  assert.ok(await store.process(b, options));
+  // A move rejected by the destination must leave the original reservation intact.
+  assert.equal(await store.process({ ...a, registrationIp: b.registrationIp, generation: 'moved' }, options), false);
+  const next = make('c', a.registrationIp, 5000);
+  assert.equal(await store.process(next, options), false);
+  await until(() => store.process(next, options));
+  assert.equal(await store.process({ ...a, lease: Date.now() + 5000 }, { ...options, expect: 'a' }), false);
+  assert.ok(await store.process(b, { expect: 'b', remove: true }));
+  assert.ok(await store.process({ ...next, registrationIp: b.registrationIp, generation: 'new' }, options));
+  assert.equal(await store.process(next, { expect: 'c', remove: true }), false);
+  assert.equal(await store.process(make('d', b.registrationIp, 5000), options), false);
 });
 
 // Set MCC_TEST_REDIS and MCC_TEST_PEM (ca.pem, cert.pem, key.pem) to run the same contract across mTLS gateways.

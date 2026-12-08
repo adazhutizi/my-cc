@@ -22,6 +22,17 @@ node enterprise/gateway/server.mjs
 
 允许哪些来源连接网关由部署层控制，原有部署可移除 `GATEWAY_TRUSTED_PROXIES`。需要固定单一入口时可设置 `GATEWAY_PUBLIC_ORIGIN`，例如 `https://terminal.example.com`。
 
+### 终端注册来源与并发数
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `GATEWAY_REGISTRATION_IP_ALLOWLIST` | 未设置时允许所有来源 | 允许注册终端的 IP 或 CIDR 网段，用英文逗号分隔，支持 IPv4 和 IPv6。显式设为空字符串会拒绝所有终端注册。 |
+| `GATEWAY_MAX_SESSIONS_PER_IP` | `20` | 每个来源 IP 可以同时注册的在线终端数，取正整数。同一 IP 上使用不同密钥的终端合并计数。 |
+
+网关按前述代理规则识别来源 IP。同一 NAT 出口的工作机共享名额。名单外的手机仍可登录、扫码和切换终端，浏览器页签不占注册名额。达到上限后，新进程会在后台重试。同一进程重连沿用原名额。终端断开后释放名额，网关异常停止时由最后一次心跳的 45 秒租约回收。
+
+使用 Redis 时，全部网关共同计数。请在各节点部署相同的名单和上限，修改时递增 `GATEWAY_REVISION`。从旧版本升级时，应更新所有节点后再依赖集群限额。已有 TOML 配置也可使用顶层 `registration_ip_allowlist = ["10.20.0.0/16", "192.168.50.0/24"]` 和 `max_sessions_per_ip = 30`。
+
 ## 启动工作终端
 
 在仓库根目录安装客户端 `my-cc`。
@@ -79,6 +90,15 @@ my-cc --mode enterprise --config gateway.toml
 IMAGE=swr.cn-south-1.myhuaweicloud.com/anjoyfood/my-cc-gateway:latest
 docker pull "$IMAGE"
 docker run -d --name my-cc-gateway --read-only -p 8717:8080 "$IMAGE"
+```
+
+若只允许三个办公网段注册，并将每个来源 IP 的上限设为 30，可将上面的 `docker run` 换成以下命令。
+
+```sh
+docker run -d --name my-cc-gateway --read-only -p 8717:8080 \
+  -e GATEWAY_REGISTRATION_IP_ALLOWLIST='10.20.0.0/16,192.168.50.0/24,2001:db8:1234::/48' \
+  -e GATEWAY_MAX_SESSIONS_PER_IP=30 \
+  "$IMAGE"
 ```
 
 **密钥名单。** 默认允许自助注册。已使用 `GATEWAY_CREDENTIALS` 限制接入的部署，名单中每项只需 `sha256`，可选 `expires_at`。运行 `node enterprise/gateway/server.mjs --issue-key --env` 可在本地生成随机个人密钥及其名单配置。已有名单可用 `GATEWAY_REGISTRATION=open` 同时允许自助注册。
