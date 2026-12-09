@@ -86,6 +86,8 @@ By default, any source IP can register up to 20 online terminals at a time. Set 
 
 Programs such as Claude Code and Codex can send a terminal bell (BEL) or an OSC notification when a task finishes or needs input. If you are viewing that session, its terminal page briefly shows **终端需要关注** (Terminal needs attention). After a reconnect, only new alerts appear.
 
+`my-cc` respects Claude Code's notification channel and timing. With the default `auto` channel, Claude Code decides whether to send an alert based on the terminal it detects. Even after a turn finishes, a background enterprise tab shows a red dot only when it receives a bell or an OSC notification. [Claude Code notification settings](https://code.claude.com/docs/en/settings-reference#preferrednotifchannel)
+
 - **Personal mode.** The program follows the focus of the terminal window on your computer. It uses that window's focus state to decide when to notify you even while you view or operate the session in a browser.
 - **Enterprise mode.** When you switch from session A to B in the gateway, programs that enabled focus reporting receive a focus-out event in A and a focus-in event in B, even if A is still the frontmost window on your computer. An alert from A puts a red dot on its session tab. Viewing A clears the dot. If you return to A on your computer, your first keystroke restores focus before the program receives the key.
 
