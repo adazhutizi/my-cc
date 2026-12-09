@@ -82,6 +82,15 @@ Administrators can run the gateway with Node.js 24+ and pnpm or start a single H
 
 By default, any source IP can register up to 20 online terminals at a time. Set `GATEWAY_REGISTRATION_IP_ALLOWLIST` to restrict registration to specific IPv4 or IPv6 networks, and `GATEWAY_MAX_SESSIONS_PER_IP` to change the limit. Terminals behind the same public IP share the limit across personal keys. Phones can still scan a QR code from outside the allowlist, and browser tabs do not count toward the limit. [Registration settings and example](enterprise/README.md#终端注册来源与并发数)
 
+## Terminal focus and task notifications
+
+Programs such as Claude Code and Codex can send a terminal bell (BEL) or an OSC notification when a task finishes or needs input. If you are viewing that session, its terminal page briefly shows **终端需要关注** (Terminal needs attention). After a reconnect, only new alerts appear.
+
+- **Personal mode.** The program follows the focus of the terminal window on your computer. It uses that window's focus state to decide when to notify you even while you view or operate the session in a browser.
+- **Enterprise mode.** When you switch from session A to B in the gateway, programs that enabled focus reporting receive a focus-out event in A and a focus-in event in B, even if A is still the frontmost window on your computer. An alert from A puts a red dot on its session tab. Viewing A clears the dot. If you return to A on your computer, your first keystroke restores focus before the program receives the key.
+
+To receive system notifications when the page is in the background or its window loses focus, open it over HTTPS or on `localhost` in a browser that supports notifications. Click **启用通知** (Enable notifications) in the terminal status bar and grant permission. In-page alerts and session dots work without notification permission.
+
 ## CLI Arguments
 
 | Argument | Default | Description |
@@ -145,6 +154,8 @@ The server and Web client communicate using a binary protocol with the format `[
 | Pong | `0x08` | S→C | — | Heartbeat reply |
 | ReplayEnd | `0x09` | S→C | — | Replay complete, client can resume input |
 | ReplayMode | `0x0A` | S→C | `[mode u8]` | Replay mode: `0`=incremental resume, `1`=full replay |
+| Focus | `0x0B` | C→S | `[focused u8]` | Explicit enterprise session switch, 0 for blur and 1 for focus |
+| Attention | `0x0C` | S→C | `[seq u64 BE]` | Live enterprise notification with a per-session sequence number |
 
 ### Web Recovery & Scaling
 
@@ -192,12 +203,15 @@ src/
 ├── client/        # Mode selection, gateway connection, and QR codes
 ├── terminal/      # Local terminal control
 │   ├── mod.rs     # raw mode, local terminal forwarding
+│   ├── signals.rs # Enterprise session titles, focus reports, and alerts
 │   ├── unix.rs    # SIGWINCH window change listening
 │   └── windows.rs # Polling for window changes, enables Windows VT input
 └── server.rs      # HTTP + WebSocket server
 static/
 ├── index.html     # xterm.js page shared by both modes
-└── terminal-viewport.js  # Mobile keyboard and viewport layout
+├── terminal-viewport.js  # Mobile keyboard and viewport layout
+├── terminal-notifications.js  # Browser notification permission and background alerts
+└── notification-worker.js     # Show notifications and handle clicks via a service worker
 enterprise/gateway/       # Node.js gateway and process directory UI
 deploy/gateway/           # Gateway Dockerfile
 tests/

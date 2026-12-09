@@ -6,4 +6,6 @@ for (const file of ['index.html', 'app.js', 'portal.css']) {
   await copyFile(path('./web/' + file), path('./dist/' + file));
 }
 await copyFile(path('../../static/index.html'), path('./dist/terminal.html'));
-await copyFile(path('../../static/terminal-viewport.js'), path('./dist/terminal-viewport.js'));
+for (const file of ['terminal-viewport.js', 'terminal-notifications.js', 'notification-worker.js']) {
+  await copyFile(path('../../static/' + file), path('./dist/' + file));
+}

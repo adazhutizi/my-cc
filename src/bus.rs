@@ -1,3 +1,5 @@
+#[cfg(feature = "client")]
+use crate::terminal::signals::{SessionInfo, SessionSignals};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
@@ -24,6 +26,8 @@ impl From<OutputEvent> for ConsoleOutput {
 
 #[derive(Clone)]
 pub struct EventBus {
+    #[cfg(feature = "client")]
+    signals: Arc<std::sync::OnceLock<StdMutex<SessionSignals>>>,
     output_tx: broadcast::Sender<OutputEvent>,
     console_tx: broadcast::Sender<ConsoleOutput>,
     output_log: Arc<StdMutex<Vec<OutputEvent>>>,
@@ -40,6 +44,8 @@ impl EventBus {
         let (input_tx, input_rx) = mpsc::channel(buffer);
         let (resize_tx, _) = broadcast::channel(16);
         EventBus {
+            #[cfg(feature = "client")]
+            signals: Arc::default(),
             output_tx,
             console_tx,
             output_log: Arc::new(StdMutex::new(Vec::with_capacity(MAX_OUTPUT_LOG))),
@@ -52,7 +58,47 @@ impl EventBus {
 
     pub fn send_output(&self, data: impl AsRef<[u8]>) {
         let data = data.as_ref();
+        #[cfg(feature = "client")]
+        if let Some(signals) = self.signals.get() {
+            signals.lock().unwrap().observe(data);
+        }
         self.publish(data, ConsoleOutput::Stdout(data.to_vec()));
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn track_session(&self) -> tokio::sync::watch::Receiver<SessionInfo> {
+        let (signals, rx) = SessionSignals::new();
+        assert!(self.signals.set(StdMutex::new(signals)).is_ok());
+        rx
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn try_web_focus(&self, focused: bool) -> Result<(), mpsc::error::TrySendError<()>> {
+        if let Some(signals) = self.signals.get() {
+            let mut signals = signals.lock().unwrap();
+            let permit = self.input_tx.try_reserve()?;
+            if let Some(bytes) = signals.web_focus(focused) {
+                permit.send(bytes.to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send_console_input(
+        &self,
+        permit: mpsc::Permit<'_, Vec<u8>>,
+        bytes: &[u8],
+        _interactive: bool,
+    ) {
+        #[cfg(feature = "client")]
+        if _interactive {
+            if let Some(signals) = self.signals.get() {
+                let mut signals = signals.lock().unwrap();
+                permit.send(signals.local_input(bytes));
+                return;
+            }
+        }
+        permit.send(bytes.to_vec());
     }
 
     /// Display a notice on the host's stderr and include only its public representation in the stream.

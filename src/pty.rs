@@ -12,16 +12,16 @@ use crate::bus::EventBus;
 /// 是 win32-input-mode 完整序列（\x1b[27;...;_，27=VK_ESCAPE），ConPTY 能正确解析。
 /// 这里把单独 ESC 改写成与之相同的完整按键序列（keydown + keyup），与本地键盘对齐。
 #[cfg(windows)]
-fn rewrite_lone_esc(data: Vec<u8>) -> Vec<u8> {
-    if data.as_slice() == b"\x1b" {
-        b"\x1b[27;1;27;1;32;1_\x1b[27;1;27;0;32;1_".to_vec()
+pub(crate) fn rewrite_lone_esc(data: &[u8]) -> &[u8] {
+    if data == b"\x1b" {
+        b"\x1b[27;1;27;1;32;1_\x1b[27;1;27;0;32;1_"
     } else {
         data
     }
 }
 
 #[cfg(not(windows))]
-fn rewrite_lone_esc(data: Vec<u8>) -> Vec<u8> {
+pub(crate) fn rewrite_lone_esc(data: &[u8]) -> &[u8] {
     data
 }
 
@@ -121,9 +121,8 @@ impl PtyProcess {
         std::thread::spawn(move || {
             let mut input_rx = input_rx;
             while let Some(data) = input_rx.blocking_recv() {
-                let data = rewrite_lone_esc(data);
                 let mut w = writer.lock().unwrap();
-                if w.write_all(&data).is_err() {
+                if w.write_all(rewrite_lone_esc(&data)).is_err() {
                     break;
                 }
             }

@@ -81,7 +81,7 @@ PTY ←→ EventBus（broadcast + mpsc 通道 + 输出回放日志） ←→ { �
 - Resize payload 固定 4 字节：`rows` 和 `cols` 都是 big-endian `u16`
 - Output payload 格式为 `[seq u64 BE][data]`，每条输出都携带序列号
 - ReplayMode payload 固定 1 字节：`0x00`=增量续传，`0x01`=全量回放
-- Web 客户端通过回放最近的 PTY 原始输出恢复画面；服务端不做终端状态重建，也不解析 ANSI 状态
+- Web 客户端通过回放最近的 PTY 原始输出恢复画面。企业客户端另行跟踪标题、焦点报告模式和实时提醒；画面仍由浏览器中的 xterm.js 解析。
 - `src/lib.rs` 将模块以 `pub` 重新导出，供集成测试使用（`tests/` 目录中使用 `use my_cc::...`）
 - Windows ConPTY 的输入状态机会把单独的 `0x1b` 当作未完成的转义序列挂起（方向键 `\x1b[A`、Alt+键 `\x1b<key>` 等多字节序列不受影响）；本地键盘经 VT-input 产出 win32-input-mode 完整序列（`\x1b[27;1;27;1;32;1_`，27=VK_ESCAPE），Web 端发的标准 VT 单独 `0x1b` 由 `pty.rs` 的 `rewrite_lone_esc` 改写为同样的完整序列，否则单独 Esc 会被吞掉
 - EventBus 输出日志上限 9001 条（与 Windows Terminal 默认回滚行数一致，`bus.rs` 的 `MAX_OUTPUT_LOG`）；broadcast channel 缓冲区 16384

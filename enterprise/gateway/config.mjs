@@ -133,5 +133,6 @@ export const matchesProcess = (p, id) => p && typeof id === 'string' && (p.id ==
 export const matchesRestore = (p, hash) => p && typeof hash === 'string' && (p.restoreHash === hash || p.legacyRestoreHash === hash || p.aliases?.some(alias => alias.restoreHash === hash));
 
 export function publicProcess(p) {
-  return { id: p.id, device: p.device, program: p.program, title: p.title, started: p.started, online: !!online(p) };
+  return { id: p.id, device: p.device, program: p.program, title: p.title, started: p.started, online: !!online(p),
+    ...(p.supportsAttention && { supportsAttention: true }) };
 }

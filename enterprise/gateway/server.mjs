@@ -74,6 +74,8 @@ function cookie(name, value, maxAge, path = '/') {
   return name + '=' + value + '; Path=' + path + '; HttpOnly; SameSite=Strict; Max-Age=' + maxAge + (name.startsWith('__') ? '; Secure' : '');
 }
 const assets = new Map([
+  ['/ui/terminal-notifications.js', ['terminal-notifications.js', 'text/javascript']],
+  ['/notification-worker.js', ['notification-worker.js', 'text/javascript']],
   ['/ui/app.js', ['app.js', 'text/javascript']], ['/ui/terminal-viewport.js', ['terminal-viewport.js', 'text/javascript']],
   ['/ui/portal.css', ['portal.css', 'text/css']],
 ]);
@@ -359,6 +361,8 @@ export function createGateway(file, redisUrl, env = process.env) {
     const g = await principal(req, match[1]), p = await processFor(g, match[1]);
     if (!online(p)) throw fail(409);
     const lastSeq = url.searchParams.get('lastSeq') || '0';
+    const attentionOnly = url.searchParams.get('attention') === '1';
+    if (attentionOnly && !p.supportsAttention) throw fail(409);
     if (!/^\d{1,20}$/.test(lastSeq) || BigInt(lastSeq) > 0xffffffffffffffffn) throw fail(400);
     const agent = agents.get(p.id);
     let peer, capture;
@@ -380,6 +384,7 @@ export function createGateway(file, redisUrl, env = process.env) {
       if (!address) throw fail(503, '终端所在网关暂不可用');
       const target = new URL('/p/' + p.id + '/ws', peerOrigin(address));
       target.search = new URLSearchParams({ lastSeq, generation: p.generation });
+      if (attentionOnly) target.searchParams.set('attention', '1');
       const name = g.ref.name;
       const headers = { Cookie: name + '=' + cookiesOf(req).get(name), 'X-Mcc-Cookie-Scheme': req.cookieNames === httpsCookies ? 'https' : 'http' };
       peer = new WebSocket(target, { ...peerTLS, headers, maxPayload: 128 * 1024, handshakeTimeout: 4000, perMessageDeflate: false });
@@ -410,7 +415,7 @@ export function createGateway(file, redisUrl, env = process.env) {
         for (const data of early) ws.send(data, { binary: true });
         peer.resume();
       }
-      else localTerminal(ws, agent, lastSeq);
+      else localTerminal(ws, agent, lastSeq, attentionOnly);
     });
   }
   const server = http.createServer((req, res) => request(req, res).catch(err => {

@@ -88,6 +88,7 @@ body.in-terminal > .masthead { display: none; }
 #session-strip a:hover { background: #1b2744; }
 #session-strip a[aria-current="page"] { background: #1d2a4a; border-bottom-color: var(--session-accent); color: #e6e6e6; }
 #session-strip a[aria-current="page"] strong { font-weight: 650; }
+#session-strip a.unread strong::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 5px; border-radius: 50%; background: #ff626b; vertical-align: 1px; }
 .session-picker { position: relative; padding-inline: 9px; margin: 0; font-weight: 600; }
 .session-picker select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
 .terminal-top :focus-visible, .session-picker:focus-within { outline: 2px solid var(--session-accent); outline-offset: -3px; }

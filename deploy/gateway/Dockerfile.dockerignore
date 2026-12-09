@@ -9,3 +9,5 @@
 !static/
 !static/index.html
 !static/terminal-viewport.js
+!static/terminal-notifications.js
+!static/notification-worker.js

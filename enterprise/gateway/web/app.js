@@ -41,6 +41,72 @@
   }
   const host = $('terminal-host'), bar = document.querySelector('.terminal-top');
   const activeFrame = () => host.querySelector('iframe:not([inert])');
+  const unread = new Set(), lastAttention = new Map(), watchers = new Map();
+  let processes = new Map(), requestedSelection;
+  function paintUnread(id) {
+    const link = $('session-strip').querySelector('[data-process-id="' + id + '"]');
+    if (link) {
+      link.classList.toggle('unread', unread.has(id));
+      link.setAttribute('aria-label', link.title + (unread.has(id) ? '，有新提醒' : ''));
+    }
+    const option = $('session-select').querySelector('option[value="' + id + '"]');
+    if (option) option.text = (unread.has(id) ? '● ' : '') + option.dataset.label;
+  }
+  function readSession(id) {
+    if (!terminalPageInBackground() && unread.delete(id)) paintUnread(id);
+  }
+  function attention(id, sequence) {
+    const p = processes.get(id);
+    if (!p) return;
+    if (typeof sequence === 'bigint') {
+      if (sequence <= (lastAttention.get(id) ?? 0n)) return;
+      lastAttention.set(id, sequence);
+    }
+    const frame = activeFrame();
+    if (!terminalPageInBackground() && frame?.dataset.processId === id) {
+      frame.contentWindow.dispatchEvent(new Event('terminal-show-notice'));
+    } else {
+      unread.add(id);
+      paintUnread(id);
+      notifyBackgroundTerminal(p.title || p.program, 'my-cc-' + id);
+    }
+  }
+  // An unopened tab needs only live notifications. Its full terminal stream takes
+  // over after opening, with the same sequence number during the brief overlap.
+  function syncWatcher(id) {
+    const p = processes.get(id);
+    const frame = host.querySelector('[data-process-id="' + id + '"]');
+    const existing = watchers.get(id);
+    if (!p?.online || !p.supportsAttention || frame?.hasAttribute('data-stream-open')) {
+      if (existing) { watchers.delete(id); existing.close(); }
+      return;
+    }
+    if (existing) return;
+    const url = new URL(path(id) + 'ws?attention=1', location.href);
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(url);
+    const watchingIdentity = identity;
+    ws.binaryType = 'arraybuffer';
+    watchers.set(id, ws);
+    ws.onmessage = e => {
+      if (watchingIdentity !== identity || e.data.byteLength !== 9) return;
+      const view = new DataView(e.data);
+      if (view.getUint8(0) === 0x0c) attention(id, view.getBigUint64(1));
+    };
+    ws.onclose = () => { if (watchers.get(id) === ws) watchers.delete(id); };
+  }
+  function updateProcesses(rows) {
+    processes = new Map(rows.map(p => [p.id, p]));
+    for (const id of watchers.keys()) if (!processes.has(id)) syncWatcher(id);
+    for (const id of unread) if (!processes.has(id)) unread.delete(id);
+    for (const id of lastAttention.keys()) if (!processes.has(id)) lastAttention.delete(id);
+    for (const id of processes.keys()) syncWatcher(id);
+  }
+  function requestFocus(frame, focused) {
+    if (!frame || (frame.hasAttribute('data-connected-before') && !frame.hasAttribute('data-stream-open'))) return;
+    frame.dataset.requestedFocus = focused ? '1' : '0';
+    frame.contentWindow?.dispatchEvent(new Event('terminal-focus-request'));
+  }
   const syncViewport = observeTerminalViewport(() => document.activeElement === activeFrame(), viewport => {
     if ($('terminal-view').hidden) return;
     setTerminalViewport(document.documentElement, viewport);
@@ -121,6 +187,7 @@
   }
   // Keep the original QR URL recoverable even while viewing a different terminal.
   function selectSession(id) {
+    requestedSelection = id;
     if (!scan?.id || location.href !== scan.url) return navigate(id ? sessionUrl(id) : '/');
     const current = history.state?.scanId === scan.id ? history.state.processId : scan.id;
     if (current !== id) history.pushState({ scanId: scan.id, processId: id }, '', scan.url);
@@ -199,6 +266,7 @@
         group.label = p.device; groups.set(p.device, group); select.append(group);
       }
       const option = new Option(name + ' · ' + p.id.slice(-8), p.id);
+      option.dataset.label = option.text;
       option.disabled = !p.online; groups.get(p.device).append(option);
       if (!p.online && p.id !== current.id) continue;
       const link = node('a', '');
@@ -206,12 +274,16 @@
       link.append(node('strong', name), node('small', (names.get(groupKey(p)) > 1 ? p.id.slice(-8) + ' · ' : '') + p.device));
       if (p.id === current.id) link.setAttribute('aria-current', 'page');
       strip.append(link);
+      paintUnread(p.id);
     }
     $('session-picker').hidden = strip.childElementCount < 2;
     select.value = current.id;
     $('terminal-title').textContent = title;
     document.title = title + ' · ' + current.device;
     const previous = activeFrame();
+    const switching = requestedSelection === current.id && previous?.dataset.processId !== current.id;
+    requestedSelection = undefined;
+    if (switching) requestFocus(previous, false);
     for (const f of host.children) f.inert = f.dataset.processId !== current.id;
     let frame = activeFrame();
     show('terminal');
@@ -226,10 +298,19 @@
       frame = document.createElement('iframe');
       frame.dataset.processId = current.id;
       frame.dataset.managedViewport = '';
+      frame.toggleAttribute('data-agent-attention', !!current.supportsAttention);
+      if (switching) frame.dataset.requestedFocus = '1';
       frame.src = path(current.id) + 'terminal'; frame.title = title;
+      frame.addEventListener('terminal-attention', e => attention(current.id, e.detail));
+      frame.addEventListener('terminal-stream-change', () => syncWatcher(current.id));
       frame.addEventListener('load', () => bindSession(frame));
       host.append(frame);
-    } else { frame.title = title; activate(frame, frame !== previous); }
+    } else {
+      frame.toggleAttribute('data-agent-attention', !!current.supportsAttention);
+      if (switching) requestFocus(frame, true);
+      frame.title = title; activate(frame, frame !== previous);
+    }
+    readSession(current.id);
   }
   async function loadProcesses(id, ticket, signal) {
     const url = '/api/processes' + (id ? '?target=' + id : '');
@@ -293,9 +374,10 @@
       unauthorizedSince = null;
       if (next && id) history.replaceState(null, '', path(id));
       const key = data.identity ?? JSON.stringify([data.owner, data.scope]);
-      if (identity !== key) { $('terminal-host').replaceChildren(); identity = key; }
+      if (identity !== key) { updateProcesses([]); host.replaceChildren(); identity = key; }
       $('logout').hidden = false;
       const rows = data.processes.sort((a, b) => a.device.localeCompare(b.device) || a.started - b.started || a.id.localeCompare(b.id));
+      updateProcesses(rows);
       if (source && id && id !== source && !rows.some(p => p.id === id)) id = source;
       const frame = activeFrame();
       if (frame?.hasAttribute('data-load-failed') && frame.dataset.processId === id && rows.some(p => p.id === id && p.online)) {
@@ -303,10 +385,17 @@
         frame.contentWindow.location.replace(frame.src);
       }
       const signature = JSON.stringify([key, id, rows]);
-      if (signature === lastView) return;
+      if (signature === lastView) {
+        requestedSelection = undefined;
+        return;
+      }
       lastView = signature;
       for (const frame of [...$('terminal-host').children]) if (!rows.some(p => p.id === frame.dataset.processId)) frame.remove();
-      if (!id) return list(rows);
+      if (!id) {
+        if (requestedSelection === null) requestFocus(activeFrame(), false);
+        requestedSelection = undefined;
+        return list(rows);
+      }
       const p = rows.find(p => p.id === id);
       if (!p) return status('当前账户没有可访问的对应进程。');
       if (!p.online && !$('terminal-host').querySelector('[data-process-id="' + id + '"]')) return status('设备已离线，正在等待重新连接。');
@@ -328,7 +417,7 @@
           if (time - unauthorizedSince < AUTH_RECHECK_MS) return;
         }
         unauthorizedSince = null;
-        $('terminal-host').replaceChildren(); identity = ''; $('logout').hidden = true;
+        updateProcesses([]); host.replaceChildren(); identity = ''; $('logout').hidden = true;
         if (pendingLogin !== id) $('recovery-process').hidden = true;
         pendingLogin = id;
         show('login');
@@ -384,7 +473,11 @@
     else if (link.classList.contains('workbench-back')) selectSession(null);
     else navigate(link.href);
   });
-  window.addEventListener('popstate', refresh);
+  window.addEventListener('popstate', () => {
+    requestedSelection = scan && location.href === scan.url
+      ? (history.state?.scanId === scan.id ? history.state.processId : scan.id) : target() || null;
+    refresh();
+  });
   window.addEventListener('hashchange', refresh);
   window.addEventListener('storage', e => {
     if (e.key === logoutKey && e.newValue) {
@@ -399,14 +492,24 @@
   }
   window.addEventListener('pagehide', suspend);
   window.addEventListener('pageshow', e => { if (e.persisted) refresh(); });
-  window.addEventListener('focus', refresh);
+  window.addEventListener('focus', () => {
+    readSession(activeFrame()?.dataset.processId);
+    refresh();
+  });
   window.addEventListener('online', refresh);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) suspend();
-    else refresh();
+    else {
+      readSession(activeFrame()?.dataset.processId);
+      refresh();
+    }
   });
   refresh();
   setInterval(() => {
+    if (document.hidden) {
+      for (const id of processes.keys()) syncWatcher(id);
+      return;
+    }
     if ($('login-view').hidden || hadSession || pendingLogin || rememberedTab()) refresh();
   }, 5000);
 })();

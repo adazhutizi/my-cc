@@ -7,6 +7,7 @@ use crate::{
     bus::EventBus,
     protocol::{Message as Frame, MessageType},
     session::terminal_frames,
+    terminal::signals::SessionInfo,
 };
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -27,11 +28,15 @@ pub struct Metadata {
     pub started: u64,
 }
 
+fn session_update(state: &SessionInfo) -> Message {
+    Message::text(json!({"type":"title","version":state.version,"title":state.title,"attention":state.attention}).to_string())
+}
+
 async fn connected(
     gateway: &Gateway,
     bus: &EventBus,
     meta: &Metadata,
-    title: &mut watch::Receiver<(u64, String)>,
+    info: &mut watch::Receiver<SessionInfo>,
     stop: &mut watch::Receiver<bool>,
     startup_link: Option<oneshot::Sender<Url>>,
 ) -> Result<()> {
@@ -48,9 +53,9 @@ async fn connected(
     req.headers_mut()
         .insert("Authorization", gateway.authorization.clone());
     let (mut ws, _) = timeout(Duration::from_secs(8), connect_async(req)).await??;
-    let initial = title.borrow_and_update().1.clone();
+    let initial = info.borrow_and_update().clone();
     let register = json!({"type":"register","instance":meta.instance,"device":meta.device,"program":meta.program,
-        "started":meta.started,"title":initial,"scan":startup_link.is_some()});
+        "started":meta.started,"title":initial.title,"attention":initial.attention,"scan":startup_link.is_some()});
     ws.send(Message::text(register.to_string())).await?;
     let ack = timeout(Duration::from_secs(8), ws.next())
         .await?
@@ -80,6 +85,11 @@ async fn connected(
     loop {
         let message = tokio::select! {
             _ = stop.changed() => {
+                // A child can ring the bell and exit in its final write.
+                if info.has_changed().unwrap_or(false) {
+                    let update = session_update(&info.borrow_and_update());
+                    let _ = timeout(Duration::from_secs(1), ws.send(update)).await;
+                }
                 let _ = timeout(Duration::from_secs(1), ws.send(Message::text(r#"{"type":"exit"}"#))).await;
                 return Ok(());
             }
@@ -88,9 +98,8 @@ async fn connected(
                 probe += 1;
                 Message::Ping(probe.to_be_bytes().to_vec().into())
             }
-            Ok(()) = title.changed() => {
-                let (version, value) = title.borrow_and_update().clone();
-                Message::text(json!({"type":"title","version":version,"title":value}).to_string())
+            Ok(()) = info.changed() => {
+                session_update(&info.borrow_and_update())
             }
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 let Ok(stream) = result else { continue };
@@ -144,11 +153,13 @@ async fn connected(
                     let stream = u32::from_be_bytes(b[..4].try_into()?);
                     if !streams.contains_key(&stream) { continue; }
                     let Some(frame) = Frame::decode(&b[4..]) else { continue };
+                    if frame.is_web_focus_input() { continue; }
                     match frame.msg_type {
                         MessageType::Input => {
                             if input.try_send(frame.payload).is_ok() { continue; }
-                            if let Some(task) = streams.remove(&stream) { task.abort(); }
-                            Message::text(json!({"type":"close","stream":stream}).to_string())
+                        }
+                        MessageType::Focus if matches!(frame.payload.as_slice(), [0] | [1]) => {
+                            if bus.try_web_focus(frame.payload[0] == 1).is_ok() { continue; }
                         }
                         MessageType::Resize => {
                             if let Some((r,c)) = frame.parse_resize() { if r != 0 && c != 0 { bus.send_resize(r,c); } }
@@ -156,6 +167,8 @@ async fn connected(
                         }
                         _ => continue,
                     }
+                    if let Some(task) = streams.remove(&stream) { task.abort(); }
+                    Message::text(json!({"type":"close","stream":stream}).to_string())
                 }
                 _ => continue,
             }
@@ -169,7 +182,7 @@ pub async fn run(
     gateway: Gateway,
     bus: EventBus,
     meta: Metadata,
-    mut title: watch::Receiver<(u64, String)>,
+    mut info: watch::Receiver<SessionInfo>,
     mut stop: watch::Receiver<bool>,
     mut startup_link: Option<oneshot::Sender<Url>>,
 ) {
@@ -182,7 +195,7 @@ pub async fn run(
                 &gateway,
                 &bus,
                 &meta,
-                &mut title,
+                &mut info,
                 &mut stop,
                 startup_link.take(),
             )

@@ -1,3 +1,5 @@
+#[cfg(feature = "client")]
+pub(crate) mod signals;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -8,7 +10,7 @@ use crossterm::terminal;
 use std::future::Future;
 use std::io::IsTerminal;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 
 use crate::bus::{ConsoleOutput, EventBus};
 
@@ -126,7 +128,7 @@ pub(crate) async fn forward_console<T: Clone + Into<ConsoleOutput>>(
     finished: impl Future<Output = ()>,
 ) -> Result<()> {
     let resize = watch_size(bus);
-    let input = read_stdin(bus.input_sender());
+    let input = read_stdin(bus, mode);
     let display = async {
         let mut stdout = tokio::io::stdout();
         tokio::pin!(finished);
@@ -168,12 +170,17 @@ pub(crate) async fn forward_console<T: Clone + Into<ConsoleOutput>>(
     }
 }
 
-async fn read_stdin(sender: mpsc::Sender<Vec<u8>>) {
+async fn read_stdin(bus: &EventBus, mode: ConsoleMode) {
+    let sender = bus.input_sender();
     let mut stdin = tokio::io::stdin();
     let mut buf = [0; 256];
     while let Ok(n) = stdin.read(&mut buf).await {
-        if n == 0 || sender.send(buf[..n].to_vec()).await.is_err() {
+        if n == 0 {
             break;
         }
+        let Ok(permit) = sender.reserve().await else {
+            break;
+        };
+        bus.send_console_input(permit, &buf[..n], mode == ConsoleMode::Interactive);
     }
 }

@@ -137,12 +137,16 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
     agents.push(agent);
     await once(agent, "open");
     const registered = once(agent, "message");
-    agent.send(JSON.stringify({ type: "register", instance: randomBytes(16).toString("hex"), device: "workstation", program, started: 1, scan: true }));
+    agent.send(JSON.stringify({ type: "register", instance: randomBytes(16).toString("hex"), device: "workstation", program, started: 1, scan: true, attention: 0 }));
     const { id, ticket } = JSON.parse((await registered)[0]);
     const session = { url: origin + "/p/" + id + "/", scanUrl: origin + "/#scan/" + ticket, id, ticket, input: "" };
+    let version = 0;
+    session.focus = [];
+    session.alert = () => agent.send(JSON.stringify({ type: "title", title: program, version: ++version, attention: version }));
     agent.on("message", (data, binary) => {
       if (binary) {
         if (data[4] === 0x02) session.input += data.subarray(5).toString();
+        if (data[4] === 0x0b) session.focus.push(data[5]);
       } else {
         const message = JSON.parse(data);
         if (message.type === "open") {
@@ -266,14 +270,30 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
     assert.ok(rect.x >= keysBox.x && rect.x + rect.width <= keysBox.x + keysBox.width);
   }
   await page.setViewportSize({ width: 390, height: 844 });
-  await bar.locator('[data-process-id="' + editor.id + '"]').click();
+  const editorTab = bar.locator('a[data-process-id="' + editor.id + '"]');
+  const shellTab = bar.locator('a[data-process-id="' + shell.id + '"]');
+  editor.alert();
+  await expect(editorTab).toHaveClass(/unread/);
+  await expect(page.locator('iframe[data-process-id="' + editor.id + '"]')).toHaveCount(0);
+  await editorTab.click();
   await expect(page).toHaveURL(editor.url);
   const editorFrame = page.frameLocator('iframe[data-process-id="' + editor.id + '"]:not([inert])');
   await editorFrame.locator('#status-dot.connected').waitFor();
+  await expect(editorTab).not.toHaveClass(/unread/);
+  await expect.poll(() => shell.focus.at(-1)).toBe(0);
+  await expect.poll(() => editor.focus).toEqual([1]);
+  shell.alert();
+  await expect(shellTab).toHaveClass(/unread/);
+  editor.alert();
+  await expect(editorFrame.locator('#terminal-notice')).toHaveText('终端需要关注');
+  await expect(editorTab).not.toHaveClass(/unread/);
   await editorFrame.locator('.xterm-helper-textarea').focus();
   await page.keyboard.press("Alt+Shift+ArrowRight");
   await expect(page).toHaveURL(shell.url);
   await expect(frame).toBeVisible();
+  await expect(shellTab).not.toHaveClass(/unread/);
+  await expect.poll(() => shell.focus.at(-1)).toBe(1);
+  await expect.poll(() => editor.focus).toEqual([1, 0]);
 
   await t.test("阅读模式跟随当前会话，释放页签占位并保留阅读位置", async () => {
     const reader = terminal.locator("#reader-toggle"), surface = terminal.locator("#terminal");
@@ -680,14 +700,50 @@ test("个人直连使用共享页面，键盘显隐和连接探测保留输入",
     assert.ok(response.ok());
     assert.ok((await response.body()).equals(await readFile(join(root, "static", file))), file);
   }
-  let connections = 0, pongs = 0;
+  let connections = 0, pongs = 0, webFocusReports = 0;
   page.on("websocket", ws => {
     connections++;
+    ws.on("framesent", ({ payload }) => {
+      if (payload[0] === 2 && ['\x1b[I', '\x1b[O'].includes(payload.subarray(1).toString())) webFocusReports++;
+    });
     ws.on("framereceived", ({ payload }) => { if (payload[0] === 8) pongs++; });
   });
   await page.goto(origin + "/?token=" + token);
   await page.locator("#status-dot.connected").waitFor();
   await checkIOSAddressBar(browser, page.url());
+  child.stdin.write("notice\r");
+  await expect(page.locator("#terminal-notice")).toHaveText("终端需要关注");
+  const textarea = page.locator(".xterm-helper-textarea");
+  await textarea.evaluate(el => el.blur());
+  await textarea.focus();
+  const fresh = await browser.newPage();
+  await fresh.addInitScript(() => {
+    window.noticeCount = 0;
+    new MutationObserver(records => {
+      for (const record of records) {
+        if (record.target.id === 'terminal-notice' && record.addedNodes.length) window.noticeCount++;
+      }
+    }).observe(document, { childList: true, subtree: true });
+  });
+  let replayEnded = false;
+  fresh.on("websocket", ws => ws.on("framereceived", ({ payload }) => { if (payload[0] === 9) replayEnded = true; }));
+  await fresh.goto(page.url());
+  await expect.poll(() => replayEnded).toBe(true);
+  await expect(fresh.locator("#terminal-notice")).toBeEmpty();
+  child.stdin.write("notice\r");
+  await expect(fresh.locator("#terminal-notice")).toHaveText("终端需要关注");
+  assert.equal(await fresh.evaluate(() => window.noticeCount), 1);
+  await fresh.evaluate(() => {
+    window.systemNotices = [];
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    window.Notification = class {
+      static permission = 'granted';
+      constructor(title, options) { window.systemNotices.push({ title, ...options }); }
+    };
+  });
+  child.stdin.write("notice\r");
+  await expect.poll(() => fresh.evaluate(() => window.systemNotices.length)).toBe(1);
+  await fresh.close();
   const status = page.locator("#statusbar"), input = page.locator(".xterm-helper-textarea");
   await input.focus();
   await expect(status).toHaveCSS("margin-top", "0px");
@@ -719,4 +775,5 @@ test("个人直连使用共享页面，键盘显隐和连接探测保留输入",
   await page.keyboard.press("Enter");
   await expect.poll(() => child.exitCode).toBe(0);
   assert.equal(connections, 1);
+  assert.equal(webFocusReports, 0);
 });

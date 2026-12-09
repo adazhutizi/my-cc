@@ -129,7 +129,10 @@ async function check(binary, scenario) {
 if (process.argv[2] === '--child') {
   process.stderr.write('MODE-CHILD-STDERR\n');
   console.log('MODE-PTY-READY');
-  createInterface({ input: process.stdin }).on('line', line => { if (line === 'done') process.exit(0); });
+  createInterface({ input: process.stdin }).on('line', line => {
+    if (line === 'done') process.exit(0);
+    if (line === 'notice') process.stdout.write('\x1b[?1004h\x1b]777;notify;test;done\x07');
+  });
 } else {
   assert.equal(process.argv.length, 3, 'Pass the path to the built my-cc binary');
   const binary = resolve(process.argv[2]);

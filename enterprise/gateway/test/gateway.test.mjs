@@ -344,7 +344,7 @@ for (const [cluster, injected] of [[false, false], [false, true], [true, false],
   const launch = async (instance, scan, gateway = a, key = keys[0]) => {
     const agent = await connect(gateway.replace('http:', 'ws:') + '/agent', { headers: { Authorization: 'Bearer ' + key } });
     clients.push(agent.ws);
-    agent.ws.send(JSON.stringify({ type: 'register', instance, device: 'desktop', program: 'test', started: 100, scan }));
+    agent.ws.send(JSON.stringify({ type: 'register', instance, device: 'desktop', program: 'test', started: 100, scan, attention: 0 }));
     return { ...agent, data: await agent.next() };
   };
   if (oldStore) {
@@ -566,7 +566,15 @@ for (const [cluster, injected] of [[false, false], [false, true], [true, false],
   assert.deepEqual(await first.next(), Buffer.concat([header, Buffer.from([2,48])]));
   browser.ws.send(Buffer.from([7]));
   assert.deepEqual(await browser.next(), Buffer.from([8]));
-  first.ws.send(JSON.stringify({ type:'title', version:1, title:'项目一' }));
+  const watcher = await connect(browserUrl + '&attention=1', { origin: b, headers: { Cookie: scoped } });
+  clients.push(watcher.ws);
+  const focus = Buffer.from([0x0b, 0]);
+  browser.ws.send(focus);
+  assert.deepEqual(await first.next(), Buffer.concat([header, focus]));
+  first.ws.send(JSON.stringify({ type:'title', version:1, title:'项目一', attention:1 }));
+  const notice = Buffer.from([0x0c, 0, 0, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(await watcher.next(), notice);
+  assert.deepEqual(await browser.next(), notice);
   await until(async () => (await list(owner)).some(p => p.title === '项目一'));
   const closed = once(browser.ws,'close');
   const loggedOut = await request(b, '/api/session', 'DELETE', null, scoped);

@@ -80,6 +80,15 @@ macOS 和 Linux 上，`--init` 和后续启动默认使用 `~/.config/my-cc/gate
 
 网关默认允许所有来源 IP 注册终端，每个 IP 最多同时注册 20 个在线终端。可用 `GATEWAY_REGISTRATION_IP_ALLOWLIST` 指定允许注册的 IPv4 或 IPv6 网段，用 `GATEWAY_MAX_SESSIONS_PER_IP` 调整上限。同一出口 IP 下的不同密钥共享名额。手机可从名单外扫码访问，浏览器页签不占名额。[注册限制与配置示例](enterprise/README.md#终端注册来源与并发数)
 
+## 终端焦点与任务提醒
+
+Claude Code、Codex 等程序可以在任务完成或需要输入时发出终端响铃（BEL）或 OSC 通知。收到这类信号时，正在查看的终端页面会短暂显示「终端需要关注」。历史输出回放时会跳过其中的提醒。
+
+- **个人模式。** 程序的焦点跟随本机终端窗口。在浏览器中查看或操作同一会话时，程序仍按本机窗口的焦点状态决定何时提醒。
+- **企业模式。** 在网关页面从会话 A 切到 B 时，即使电脑上的 A 窗口仍在前台，已开启焦点报告的 A 程序也会收到失焦事件，B 程序则会收到获焦事件。此后 A 发出提醒时，A 的会话标签会出现红点，切回查看即可清除。如果回电脑操作 A，`my-cc` 会先恢复 A 的焦点，再把第一个按键交给程序。
+
+要在网页切到后台或浏览器窗口失焦时接收系统通知，请使用支持通知的浏览器，通过 HTTPS 或本机的 `localhost` 打开页面。在终端状态栏点「启用通知」，然后允许浏览器发送通知。页面内的提示和会话红点无需通知权限。
+
 ## CLI 参数
 
 | 参数 | 默认值 | 说明 |
@@ -143,6 +152,8 @@ macOS 和 Linux 上，`--init` 和后续启动默认使用 `~/.config/my-cc/gate
 | Pong | `0x08` | S→C | — | 心跳回复 |
 | ReplayEnd | `0x09` | S→C | — | 回放结束，客户端可恢复输入 |
 | ReplayMode | `0x0A` | S→C | `[mode u8]` | 回放模式：`0`=增量续传，`1`=全量回放 |
+| Focus | `0x0B` | C→S | `[focused u8]` | 企业版主动切换会话，0 失焦、1 获焦 |
+| Attention | `0x0C` | S→C | `[seq u64 BE]` | 企业版实时提醒，同一会话按序号去重 |
 
 ### Web 端恢复与缩放
 
@@ -190,12 +201,15 @@ src/
 ├── client/        # 启动模式、网关连接和二维码
 ├── terminal/      # 本地终端控制
 │   ├── mod.rs     # raw mode、本地终端转发
+│   ├── signals.rs # 解析企业会话标题、焦点报告和提醒
 │   ├── unix.rs    # SIGWINCH 监听窗口变化
 │   └── windows.rs # 轮询检测窗口变化，启用 Windows VT input
 └── server.rs      # HTTP + WebSocket 服务
 static/
 ├── index.html     # 两种模式共用的 xterm.js 页面
-└── terminal-viewport.js  # 移动端键盘和视口布局
+├── terminal-viewport.js  # 移动端键盘和视口布局
+├── terminal-notifications.js  # 浏览器通知权限与后台提醒
+└── notification-worker.js     # 通过 Service Worker 显示和打开通知
 enterprise/gateway/       # Node.js 网关和进程列表页面
 deploy/gateway/           # 网关 Dockerfile
 tests/

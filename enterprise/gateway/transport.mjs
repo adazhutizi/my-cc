@@ -4,6 +4,7 @@ import { digest, display, keyIdentity, processId, scanRestoreToken, scanTicket, 
 import { LEASE } from './store.mjs';
 
 const MAX_BUFFER = 2 * 1024 * 1024;
+const ATTENTION = 0x0c;
 function write(ws, data, binary = false) {
   if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > MAX_BUFFER) return false;
   ws.send(data, { binary }, err => { if (err) ws.terminate(); });
@@ -28,7 +29,9 @@ export function acceptAgent(ctx, ws, grant, personalKey, ip) {
   const timer = setInterval(() => {
     if (!active && Date.now() - lastPing > 8000 || Date.now() - lastPing > LEASE * 1000) ws.terminate();
   }, 1000).unref();
-  const channel = { ws, streams, next: 0, generation: null, grant };
+  const watchers = new Set();
+  const channel = { ws, streams, watchers, next: 0, generation: null, grant };
+  let lastAttention;
   ws.on('error', () => ws.terminate());
   ws.on('ping', bytes => {
     if (!active || bytes.length !== 8) return;
@@ -60,6 +63,10 @@ export function acceptAgent(ctx, ws, grant, personalKey, ip) {
         p = { id, key: grant.key, ...(aliases.length && { aliases }), scanHash: digest(ticket), restoreHash: digest(scanRestoreToken(ticket)),
           node: ctx.node, nodeInstance: ctx.nodeInstance, generation: secret(16), registrationIp: ip, device: display(m.device),
           program: display(m.program), title: display(m.title), started: m.started, lease: Date.now() + LEASE * 1000 };
+        if (Number.isSafeInteger(m.attention) && m.attention >= 0) {
+          lastAttention = m.attention;
+          p.supportsAttention = true;
+        }
         channel.generation = p.generation;
         if (ws.readyState !== WebSocket.OPEN || !ctx.valid(grant) || !ctx.allowsIp(ip)) return ws.terminate();
         if (!await ctx.store.process(p, { maxPerIp: ctx.maxPerIp })) return stop(ws, 1013);
@@ -76,7 +83,18 @@ export function acceptAgent(ctx, ws, grant, personalKey, ip) {
     } else if (active && m.type === 'title' && Number.isSafeInteger(m.version)) {
       if (m.version <= lastTitle) return;
       lastTitle = m.version;
-      p.title = display(m.title);
+      if (p.supportsAttention && Number.isSafeInteger(m.attention) && m.attention > lastAttention) {
+        lastAttention = m.attention;
+        const frame = Buffer.alloc(9);
+        frame[0] = ATTENTION;
+        frame.writeBigUInt64BE(BigInt(lastAttention), 1);
+        for (const client of [...streams.values(), ...watchers]) {
+          if (!write(client, frame, true)) stop(client);
+        }
+      }
+      const title = display(m.title);
+      if (p.title === title) return;
+      p.title = title;
       const snapshot = { ...p };
       serial(() => owned(snapshot));
     } else if (active && m.type === 'close') {
@@ -91,17 +109,29 @@ export function acceptAgent(ctx, ws, grant, personalKey, ip) {
     clearInterval(timer);
     active = false;
     for (const browser of streams.values()) stop(browser);
+    for (const browser of watchers) stop(browser);
     if (!p) return;
     if (ctx.agents.get(p.id) === channel) ctx.agents.delete(p.id);
     serial(() => ctx.store.process({ ...p, lease: 0 }, { expect: p.generation, remove: ended }));
   });
 }
 
-export function localTerminal(browser, agent, lastSeq) {
-  if (!agent || agent.ws.readyState !== WebSocket.OPEN || agent.streams.size >= 128 || agent.next >= 0xffffffff) {
+export function localTerminal(browser, agent, lastSeq, attentionOnly = false) {
+  if (!agent || agent.ws.readyState !== WebSocket.OPEN) {
     stop(browser);
     return;
   }
+  if (attentionOnly) {
+    if (agent.watchers.size >= 128) return stop(browser);
+    agent.watchers.add(browser);
+    browser.once('close', () => agent.watchers.delete(browser));
+    browser.on('message', (data, binary) => {
+      if (binary && data.length === 1 && data[0] === 7) write(browser, Buffer.from([8]), true);
+      else stop(browser, 1002);
+    });
+    return;
+  }
+  if (agent.streams.size >= 128 || agent.next >= 0xffffffff) return stop(browser);
   const stream = ++agent.next;
   agent.streams.set(stream, browser);
   const opened = control(agent.ws, { type: 'open', stream, lastSeq });
@@ -115,7 +145,8 @@ export function localTerminal(browser, agent, lastSeq) {
   browser.on('message', (data, binary) => {
     if (!binary || !data.length) return stop(browser, 1002);
     if (data[0] === 7) { write(browser, Buffer.from([8]), true); return; }
-    if (data[0] !== 2 && !(data[0] === 3 && data.length === 5 && data.readUInt16BE(1) && data.readUInt16BE(3))) return;
+    const focus = data[0] === 0x0b && data.length === 2 && data[1] <= 1;
+    if (data[0] !== 2 && !focus && !(data[0] === 3 && data.length === 5 && data.readUInt16BE(1) && data.readUInt16BE(3))) return;
     const header = Buffer.alloc(4);
     header.writeUInt32BE(stream);
     if (!write(agent.ws, Buffer.concat([header, data]), true)) stop(browser);

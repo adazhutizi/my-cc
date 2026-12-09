@@ -113,6 +113,14 @@ async fn handle_request(
     } else {
         let (content_type, body) = match req.uri().path() {
             "/ui/terminal-viewport.js" => ("text/javascript; charset=utf-8", TERMINAL_VIEWPORT_JS),
+            "/ui/terminal-notifications.js" => (
+                "text/javascript; charset=utf-8",
+                include_str!("../static/terminal-notifications.js"),
+            ),
+            "/notification-worker.js" => (
+                "text/javascript; charset=utf-8",
+                include_str!("../static/notification-worker.js"),
+            ),
             _ => ("text/html; charset=utf-8", INDEX_HTML),
         };
         Ok(Response::builder()
@@ -149,6 +157,9 @@ async fn handle_websocket(
             match msg? {
                 Message::Binary(data) => {
                     if let Some(frame) = protocol::Message::decode(&data) {
+                        if frame.is_web_focus_input() {
+                            continue;
+                        }
                         match frame.msg_type {
                             protocol::MessageType::Input => sender.send(frame.payload).await?,
                             protocol::MessageType::Ping => pong.notify_one(),

@@ -11,6 +11,8 @@ pub enum MessageType {
     Pong = 0x08,
     ReplayEnd = 0x09,
     ReplayMode = 0x0A,
+    Focus = 0x0B,
+    Attention = 0x0C,
 }
 
 #[derive(Debug, Clone)]
@@ -20,6 +22,12 @@ pub struct Message {
 }
 
 impl Message {
+    // DOM focus events from older web pages can still arrive as ordinary input.
+    #[cfg(feature = "web-server")]
+    pub(crate) fn is_web_focus_input(&self) -> bool {
+        self.msg_type == MessageType::Input
+            && matches!(self.payload.as_slice(), b"\x1b[I" | b"\x1b[O")
+    }
     pub fn output(seq: u64, data: Vec<u8>) -> Self {
         let mut payload = Vec::with_capacity(8 + data.len());
         payload.extend_from_slice(&seq.to_be_bytes());
@@ -94,6 +102,8 @@ impl Message {
             0x08 => MessageType::Pong,
             0x09 => MessageType::ReplayEnd,
             0x0A => MessageType::ReplayMode,
+            0x0B => MessageType::Focus,
+            0x0C => MessageType::Attention,
             _ => return None,
         };
         Some(Message {
