@@ -62,7 +62,8 @@ export function acceptAgent(ctx, ws, grant, personalKey, ip) {
         const ticket = scanTicket(personalKey, id);
         p = { id, key: grant.key, ...(aliases.length && { aliases }), scanHash: digest(ticket), restoreHash: digest(scanRestoreToken(ticket)),
           node: ctx.node, nodeInstance: ctx.nodeInstance, generation: secret(16), registrationIp: ip, device: display(m.device),
-          program: display(m.program), title: display(m.title), started: m.started, lease: Date.now() + LEASE * 1000 };
+          program: display(m.program), title: display(m.title), startFolder: display(m.startFolder, 255),
+          started: m.started, lease: Date.now() + LEASE * 1000 };
         if (Number.isSafeInteger(m.attention) && m.attention >= 0) {
           lastAttention = m.attention;
           p.supportsAttention = true;

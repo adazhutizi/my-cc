@@ -275,7 +275,13 @@
         rename.type = 'button';
         rename.setAttribute('aria-label', '重命名会话 ' + name + ' · ' + p.id.slice(-8));
         rename.onclick = () => editName(p);
-        info.append(node('strong', name), node('small', p.program + ' · ' + new Date(p.started * 1000).toLocaleString() + ' · ' + p.id.slice(-8)));
+        info.append(node('strong', name));
+        if (p.startFolder) {
+          const folder = node('div', '', 'process-folder');
+          folder.append(node('span', '启动目录'), node('bdi', p.startFolder));
+          info.append(folder);
+        }
+        info.append(node('small', p.program + ' · ' + new Date(p.started * 1000).toLocaleString() + ' · ' + p.id.slice(-8)));
         row.append(info, node('span', p.online ? '在线' : '离线', 'state' + (p.online ? '' : ' off')), rename);
         if (p.online) {
           const link = node('a', '进入终端 →', 'link row-link');

@@ -25,6 +25,7 @@ pub struct Metadata {
     pub instance: String,
     pub device: String,
     pub program: String,
+    pub start_folder: String,
     pub started: u64,
 }
 
@@ -55,7 +56,7 @@ async fn connected(
     let (mut ws, _) = timeout(Duration::from_secs(8), connect_async(req)).await??;
     let initial = info.borrow_and_update().clone();
     let register = json!({"type":"register","instance":meta.instance,"device":meta.device,"program":meta.program,
-        "started":meta.started,"title":initial.title,"attention":initial.attention,"scan":scan_link.is_some()});
+        "startFolder":meta.start_folder,"started":meta.started,"title":initial.title,"attention":initial.attention,"scan":scan_link.is_some()});
     ws.send(Message::text(register.to_string())).await?;
     let ack = timeout(Duration::from_secs(8), ws.next())
         .await?

@@ -18,6 +18,7 @@ use crate::{
 pub(super) async fn run(
     session: TerminalSession,
     command: &str,
+    cwd: &Path,
     mode: ConsoleMode,
     path: PathBuf,
     gateway: Gateway,
@@ -32,6 +33,11 @@ pub(super) async fn run(
         program: Path::new(command)
             .file_name()
             .unwrap_or(OsStr::new("shell"))
+            .to_string_lossy()
+            .into_owned(),
+        start_folder: cwd
+            .file_name()
+            .unwrap_or(OsStr::new("根目录"))
             .to_string_lossy()
             .into_owned(),
         started: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),

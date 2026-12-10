@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::iter::once;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,16 +41,19 @@ pub struct TerminalSession {
 impl TerminalSession {
     /// The child starts here. Attach transport and title listeners before calling run.
     pub fn spawn(command: &str, args: &[String]) -> Result<Self> {
-        Self::spawn_with_env(command, args, &[])
+        Self::spawn_with_env(command, args, &std::env::current_dir()?, &[])
     }
 
     pub(crate) fn spawn_with_env(
         command: &str,
         args: &[String],
+        cwd: &Path,
         env: &[(&str, &str)],
     ) -> Result<Self> {
         let (rows, cols) = get_terminal_size();
-        let pty = Arc::new(PtyProcess::spawn_with_env(command, args, rows, cols, env)?);
+        let pty = Arc::new(PtyProcess::spawn_with_env(
+            command, args, rows, cols, cwd, env,
+        )?);
         let bus = EventBus::new(16384);
         bus.send_resize(rows, cols);
         let mut sizes = bus.subscribe_resize();

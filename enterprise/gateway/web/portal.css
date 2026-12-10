@@ -69,7 +69,10 @@ label { display: block; font-size: 14px; font-weight: 650; margin-bottom: 9px; }
 .process-info { flex: 1; min-width: 0; }
 .process-info strong, .process-info small { display: block; }
 .process-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.process-info small { margin-top: 4px; color: var(--muted); font-size: 12px; }
+.process-folder { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; }
+.process-folder span { flex: none; color: var(--muted); font-size: 12px; }
+.process-folder bdi { min-width: 0; font: 13px/1.4 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.process-info small { margin-top: 4px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .state { white-space: nowrap; font-size: 12px; color: var(--muted); }
 .state::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; background: #39815a; }
 .state.off::before { background: #829087; }
@@ -119,7 +122,8 @@ body.in-terminal > .masthead { display: none; }
   nav a, nav button { font-size: 12px; padding: 8px 5px; }
   .login-column form { margin-top: 23px; }
   .page-heading { align-items: start; }
-  .process-row { gap: 8px; padding: 14px 10px; }
+  .process-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 12px; padding: 12px 14px; }
+  .process-info { grid-column: 1 / -1; }
   .row-link { min-width: 57px; }
   .device-head { padding-inline: 12px; }
 }

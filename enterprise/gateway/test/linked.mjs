@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { runInNewContext } from 'node:vm';
 import { WebSocket } from 'ws';
@@ -41,6 +41,7 @@ if (process.argv[2] === '--shell') {
   const child = spawnSync(process.argv[4], process.argv.slice(5), { stdio: 'inherit' });
   process.exitCode = child.status ?? 1;
 } else if (process.argv[2] === '--child') {
+  process.chdir(tmpdir());
   process.stdout.write('\x1b]2;MCC title\x07\r\nMCC-READY\r\n');
   createInterface({ input: process.stdin }).on('line', text => {
     if (text === 'auto') {
@@ -81,6 +82,7 @@ if (process.argv[2] === '--shell') {
     const ownerCookie = login.headers.getSetCookie()[0].split(';')[0];
     let registered;
     while (!(registered = (await processes(ownerCookie)).find(p => p.online))) await sleep(25);
+    assert.equal(registered.startFolder, basename(import.meta.dirname));
     const ticket = createHmac('sha256', key).update('my-cc/scan/v1\0' + registered.id).digest().subarray(0, 24).toString('base64url');
     // Send the expected QR payload over the private test pipe. The driver checks the actual terminal glyphs.
     console.log(origin + '/#scan/' + ticket);
@@ -138,6 +140,7 @@ if (process.argv[2] === '--shell') {
     assert.equal((await resumed.json()).id, id);
     cookie = resumed.headers.getSetCookie()[0].split(';')[0];
     while (!(await processes(cookie)).some(p => p.id === id && p.online && p.title === 'MCC title')) await sleep(100);
+    assert.equal((await processes(cookie)).find(p => p.id === id).startFolder, registered.startFolder);
     await exchange('two', seq);
     if (lateGateway) {
       const sibling = new WebSocket(origin.replace('http:', 'ws:') + '/agent', { headers: { Authorization: 'Bearer ' + key } });

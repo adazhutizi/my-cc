@@ -73,9 +73,11 @@ impl ClientOptions {
                 .as_ref()
                 .and_then(|h| h.address().ok())
                 .unwrap_or_else(|| "unavailable".into());
+            let cwd = std::env::current_dir()?;
             let session = TerminalSession::spawn_with_env(
                 &command,
                 &args,
+                &cwd,
                 &[(qr_host::SESSION_ENV, &address)],
             )?;
             let (link_tx, link_rx) = watch::channel(None);
@@ -95,7 +97,7 @@ impl ClientOptions {
                     session.run(console).await
                 }
                 Launch::Enterprise { path, gateway } => {
-                    enterprise::run(session, &command, console, path, gateway, link_tx).await
+                    enterprise::run(session, &command, &cwd, console, path, gateway, link_tx).await
                 }
             }
         })

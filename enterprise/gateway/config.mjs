@@ -19,8 +19,8 @@ export const now = () => Math.floor(Date.now() / 1000);
 export const validId = id => typeof id === 'string' && /^[a-zA-Z0-9_.-]{1,96}$/.test(id);
 export const DEFAULT_MAX_SESSIONS_PER_IP = 20;
 export const online = record => record && record.lease > Date.now();
-export const display = text => typeof text === 'string'
-  ? Array.from(text.replace(/[\p{Cc}\p{Cf}]/gu, '')).slice(0, 128).join('').trim() : '';
+export const display = (text, limit = 128) => typeof text === 'string'
+  ? Array.from(text.replace(/[\p{Cc}\p{Cf}]/gu, '')).slice(0, limit).join('').trim() : '';
 
 export function processId(namespace, instance) {
   const hash = createHash('sha256');
@@ -134,6 +134,7 @@ export const matchesRestore = (p, hash) => p && typeof hash === 'string' && (p.r
 
 export function publicProcess(p) {
   return { id: p.id, device: p.device, program: p.program, title: p.title, started: p.started, online: !!online(p),
+    ...(p.startFolder && { startFolder: p.startFolder }),
     ...(p.customName && { customName: p.customName }),
     ...(p.supportsAttention && { supportsAttention: true }) };
 }

@@ -132,12 +132,12 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
   });
   await gateway.listen();
 
-  async function register(program, device = "workstation") {
+  async function register(program, device = "workstation", startFolder) {
     const agent = new WebSocket("ws://127.0.0.1:" + port + "/agent", { headers: { Authorization: "Bearer " + key } });
     agents.push(agent);
     await once(agent, "open");
     const registered = once(agent, "message");
-    agent.send(JSON.stringify({ type: "register", instance: randomBytes(16).toString("hex"), device, program, started: 1, scan: true, attention: 0 }));
+    agent.send(JSON.stringify({ type: "register", instance: randomBytes(16).toString("hex"), device, program, startFolder, started: 1, scan: true, attention: 0 }));
     const { id, ticket } = JSON.parse((await registered)[0]);
     const session = { url: origin + "/p/" + id + "/", scanUrl: origin + "/#scan/" + ticket, id, ticket, input: "" };
     let version = 0;
@@ -169,7 +169,8 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
     });
     return session;
   }
-  const shell = await register("shell"), editor = await register("editor");
+  const longFolder = "项目 " + "a".repeat(165) + "-release";
+  const shell = await register("shell", "workstation", longFolder), editor = await register("editor");
   const browser = await launchBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
@@ -179,11 +180,32 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
   await page.goto(origin);
   await page.fill("#personal-key", key);
   await page.click("#login-form button");
+  await t.test("启动文件夹显示在名称下方，长名称在手机和桌面均不遮挡操作", async () => {
+    const row = page.locator(".process-row").filter({ has: page.locator('a[data-process-id="' + shell.id + '"]') });
+    const folder = row.locator(".process-folder bdi");
+    await expect(folder).toHaveText(longFolder);
+    await expect(page.locator(".process-folder")).toHaveCount(1);
+    for (const width of [320, 1100]) {
+      await page.setViewportSize({ width, height: 844 });
+      const fits = await row.evaluate(el => {
+        const folder = el.querySelector("bdi");
+        const box = folder.getBoundingClientRect();
+        const action = el.querySelector(".rename-session").getBoundingClientRect();
+        return el.scrollWidth <= el.clientWidth && folder.scrollWidth <= folder.clientWidth &&
+          el.querySelector("strong").getBoundingClientRect().bottom <= box.top &&
+          box.bottom <= el.querySelector("small").getBoundingClientRect().top &&
+          (box.right <= action.left || box.bottom <= action.top);
+      });
+      assert.ok(fits, "folder layout at " + width + "px");
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+  });
   await t.test("目录将不同设备的在线会话排在前面，并可逐个或一键清除离线会话", async () => {
-    const first = await register("idle-first", "a-laptop"), second = await register("idle-second");
+    const first = await register("idle-first", "a-laptop", "归档"), second = await register("idle-second");
     await Promise.all([first.disconnect(), second.disconnect()]);
     await page.reload();
     await expect(page.locator(".process-row .state")).toHaveText(["在线", "在线", "离线", "离线"]);
+    await expect(page.locator(".process-row").filter({ hasText: "idle-first" }).locator(".process-folder bdi")).toHaveText("归档");
     await page.getByRole("button", { name: /删除离线会话 idle-first/ }).click();
     await expect(page.locator(".process-row .state.off")).toHaveCount(1);
     await expect(page.getByRole("button", { name: /删除离线会话 idle-second/ })).toBeVisible();

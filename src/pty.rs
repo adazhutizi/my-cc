@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -33,7 +34,7 @@ pub struct PtyProcess {
 
 impl PtyProcess {
     pub fn spawn(command: &str, args: &[String], rows: u16, cols: u16) -> Result<Self> {
-        Self::spawn_with_env(command, args, rows, cols, &[])
+        Self::spawn_with_env(command, args, rows, cols, &std::env::current_dir()?, &[])
     }
 
     pub(crate) fn spawn_with_env(
@@ -41,6 +42,7 @@ impl PtyProcess {
         args: &[String],
         rows: u16,
         cols: u16,
+        cwd: &Path,
         env: &[(&str, &str)],
     ) -> Result<Self> {
         let pty_system = native_pty_system();
@@ -70,7 +72,7 @@ impl PtyProcess {
             cmd
         };
 
-        cmd.cwd(std::env::current_dir()?);
+        cmd.cwd(cwd);
         for (k, v) in std::env::vars_os() {
             cmd.env(&k, &v);
         }

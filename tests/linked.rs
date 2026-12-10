@@ -112,6 +112,7 @@ fn check_terminal(cols: u16, rows: u16, shell_lines: u16, late_gateway: bool) ->
         let mut path = String::new();
         stdout.read_line(&mut path)?;
         let mut cmd = CommandBuilder::new("node");
+        cmd.cwd(fixture.parent().unwrap());
         cmd.env("RUST_LOG", "trace");
         cmd.arg(&fixture);
         cmd.arg("--shell");
