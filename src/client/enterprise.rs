@@ -6,9 +6,10 @@ use std::{
 };
 
 use anyhow::Result;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
+use url::Url;
 
-use super::{config::Gateway, qr, relay};
+use super::{config::Gateway, qr_host, relay};
 use crate::{
     session::TerminalSession,
     terminal::{record_startup_cursor, ConsoleMode},
@@ -20,6 +21,7 @@ pub(super) async fn run(
     mode: ConsoleMode,
     path: PathBuf,
     gateway: Gateway,
+    link_tx: watch::Sender<Option<Url>>,
 ) -> Result<()> {
     let meta = relay::Metadata {
         instance: format!("{:032x}", rand::random::<u128>()),
@@ -43,7 +45,7 @@ pub(super) async fn run(
     }
     let info = bus.track_session();
     let (stop, stop_rx) = watch::channel(false);
-    let (link_tx, link_rx) = oneshot::channel();
+    let mut link_rx = link_tx.subscribe();
     let uplink = tokio::spawn(relay::run(
         path,
         gateway,
@@ -54,9 +56,12 @@ pub(super) async fn run(
         show_qr.then_some(link_tx),
     ));
     if show_qr {
-        // Only startup owns the display. A late registration must not paint over the child's screen.
-        if let Ok(Ok(link)) = tokio::time::timeout(Duration::from_secs(1), link_rx).await {
-            let _ = qr::print(&link, Some(bus));
+        // Later registrations update the link for explicit reprints only.
+        if let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(1), link_rx.changed()).await {
+            let link = link_rx.borrow().clone();
+            if let Some(link) = link {
+                let _ = qr_host::display(&link, Some(bus)).await;
+            }
         }
     }
     let result = session.run_in_console(mode, console).await;

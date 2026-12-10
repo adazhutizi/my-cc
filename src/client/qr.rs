@@ -136,5 +136,5 @@ pub(super) fn show(gateway: &Gateway) -> Result<()> {
     );
     let mut link = gateway.origin.clone();
     link.set_fragment(Some(&format!("scan/{ticket}")));
-    print(&link, None)
+    crate::session::run_client(super::qr_host::display(&link, None))
 }

@@ -1,9 +1,11 @@
 import Redis from 'ioredis';
-import { DEFAULT_MAX_SESSIONS_PER_IP, keyIdentity, matchesProcess, processId, validId } from './config.mjs';
+import { DEFAULT_MAX_SESSIONS_PER_IP, keyIdentity, matchesProcess, online, processId, validId } from './config.mjs';
 
 export const LEASE = 45, HISTORY = 86400;
 const encode = JSON.stringify;
 const decode = value => value == null ? null : JSON.parse(value);
+const nameKey = (key, id) => 'process-name:' + key + ':' + id;
+const withName = (p, customName) => customName ? { ...p, customName } : p;
 
 export class Store {
   constructor(url, namespace = 'my-cc') {
@@ -62,6 +64,11 @@ export class Store {
     if (!scope) return this.get('session:' + hash);
     const k = 'scan-sessions:' + scope;
     return this.redis ? decode(await this.redis.hget(this.prefix + k, hash)) : this.local(k)?.get(hash);
+  }
+  // Removing a directory entry leaves existing scan logins valid for their remaining TTL.
+  async clearedScanSource({ scope, key }) {
+    const k = 'scan-sessions:' + scope;
+    return (this.redis ? await this.redis.hget(this.prefix + k, 'cleared-key') : this.local(k)?.get('cleared-key')) === key;
   }
   async endSession({ scope, hash }) {
     if (!scope) return this.take('session:' + hash);
@@ -147,19 +154,22 @@ export class Store {
   }
   // A superseded connection must never update or remove its replacement.
   // Update the process and its lookup indexes under the same generation check.
-  async process(record, { expect = '', remove = false, maxPerIp = DEFAULT_MAX_SESSIONS_PER_IP } = {}) {
+  async process(record, { expect = '', remove = false, removeOffline = false, maxPerIp = DEFAULT_MAX_SESSIONS_PER_IP } = {}) {
     const k = 'process:' + record.id;
+    const name = nameKey(record.key, record.id);
     const sessionsKey = 'scan-sessions:' + record.id;
     const scanKey = record.scanHash && 'scan:' + record.scanHash;
     const aliases = record.aliases ?? [];
     const scanGrant = { key: record.key, scope: record.id };
     const now = Date.now();
-    const scanTtl = remove ? 0 : Math.max(0, record.lease - now);
+    const deleting = remove || removeOffline;
+    const scanTtl = deleting ? 0 : Math.max(0, record.lease - now);
     const ip = record.registrationIp;
     if (!this.redis) {
       const old = this.local(k);
       if (old && old.key !== record.key) return false;
       if (expect && old?.generation !== expect) return false;
+      if (removeOffline && (!old || online(old) || old.generation !== record.generation)) return false;
       if (old?.aliases?.some(prior => !aliases.some(a => a.id === prior.id))) return false;
       if (ip && scanTtl) {
         const index = 'registration-ip:' + ip;
@@ -172,10 +182,24 @@ export class Store {
       if (old?.registrationIp && (!scanTtl || old.registrationIp !== ip)) {
         this.local('registration-ip:' + old.registrationIp)?.delete(record.id);
       }
-      if (remove) this.entries.delete(k);
-      else this.entries.set(k, { value: { ...record }, until: Date.now() + HISTORY * 1000 });
-      if (remove) this.entries.delete(sessionsKey);
-      else if (this.local(sessionsKey)) this.entries.get(sessionsKey).until = Date.now() + HISTORY * 1000;
+      if (deleting) {
+        this.entries.delete(k);
+        this.entries.delete(name);
+      } else {
+        this.entries.set(k, { value: { ...record }, until: now + HISTORY * 1000 });
+        if (this.local(name)) this.entries.get(name).until = now + HISTORY * 1000;
+      }
+      const updateSessions = k => {
+        const sessions = this.local(k);
+        if (!sessions) return;
+        if (removeOffline) sessions.set('cleared-key', record.key);
+        else if (remove) this.entries.delete(k);
+        else {
+          if (!expect) sessions.delete('cleared-key');
+          this.entries.get(k).until = now + HISTORY * 1000;
+        }
+      };
+      updateSessions(sessionsKey);
       if (scanKey) {
         if (scanTtl) this.entries.set(scanKey, { value: scanGrant, until: record.lease });
         else this.entries.delete(scanKey);
@@ -184,15 +208,18 @@ export class Store {
         const previous = 'process:' + alias.id;
         const oldSessions = 'scan-sessions:' + alias.id, sessions = this.local(oldSessions);
         if (this.local(previous)?.key === record.key) {
+          const previousName = nameKey(record.key, alias.id);
+          const customName = this.local(previousName);
+          if (customName && !deleting && !this.local(name)) this.entries.set(name, { value: customName, until: now + HISTORY * 1000 });
+          this.entries.delete(previousName);
           this.entries.delete(previous);
           sessions?.set('legacy-key', record.key);
         }
         if (sessions?.get('legacy-key') === record.key) {
-          if (remove) this.entries.delete(oldSessions);
-          else this.entries.get(oldSessions).until = Date.now() + HISTORY * 1000;
+          updateSessions(oldSessions);
         }
         for (const [index, value] of [['legacy-id:' + record.key + ':' + alias.id, record.id], ['legacy-scan:' + alias.restoreHash, scanGrant]]) {
-          if (remove) this.entries.delete(index);
+          if (deleting) this.entries.delete(index);
           else this.entries.set(index, { value, until: Date.now() + HISTORY * 1000 });
         }
       }
@@ -200,16 +227,17 @@ export class Store {
     }
     // Keep the self-registration wire format readable by older nodes during a rolling upgrade.
     const owner = keyIdentity(record.key);
-    const keys = [this.prefix + k, this.prefix + 'owner:' + owner, this.prefix + sessionsKey, this.prefix + (scanKey || k)];
+    const keys = [this.prefix + k, this.prefix + 'owner:' + owner, this.prefix + sessionsKey, this.prefix + (scanKey || k), this.prefix + name];
     for (const alias of aliases) keys.push(this.prefix + 'process:' + alias.id,
       this.prefix + 'legacy-id:' + record.key + ':' + alias.id, this.prefix + 'legacy-scan:' + alias.restoreHash,
-      this.prefix + 'scan-sessions:' + alias.id);
+      this.prefix + 'scan-sessions:' + alias.id, this.prefix + nameKey(record.key, alias.id));
     return !!await this.redis.eval(`
       local raw = redis.call('GET',KEYS[1])
       local old = raw and cjson.decode(raw)
       if old and old.key ~= ARGV[10] then return 0 end
       if ARGV[1] ~= '' and (not old or old.generation ~= ARGV[1]) then return 0 end
       local incoming = cjson.decode(ARGV[4])
+      if ARGV[15] == '1' and (not old or old.generation ~= incoming.generation or (old.lease or 0) > tonumber(ARGV[7])) then return 0 end
       if old and old.aliases and ARGV[1] == '' then
         local included = {}
         for _,a in ipairs(incoming.aliases or {}) do included[a.id] = true end
@@ -229,33 +257,44 @@ export class Store {
       if old and old.registrationIp and (ttl == 0 or old.registrationIp ~= ip) then
         redis.call('ZREM',ARGV[12] .. old.registrationIp,ARGV[3])
       end
+      local function updateSessions(k)
+        if ARGV[15] == '1' then
+          if redis.call('EXISTS',k) == 1 then redis.call('HSET',k,'cleared-key',ARGV[10]) end
+        elseif ARGV[2] == '1' then redis.call('DEL',k)
+        else
+          if ARGV[1] == '' then redis.call('HDEL',k,'cleared-key') end
+          redis.call('EXPIRE',k,ARGV[5])
+        end
+      end
+      updateSessions(KEYS[3])
       if ARGV[2] == '1' then
-        redis.call('DEL',KEYS[1],KEYS[3])
+        redis.call('DEL',KEYS[1],KEYS[5])
         redis.call('ZREM',KEYS[2],ARGV[3])
       else
         redis.call('SET',KEYS[1],ARGV[4],'EX',ARGV[5])
+        redis.call('EXPIRE',KEYS[5],ARGV[5])
         redis.call('ZADD',KEYS[2],ARGV[6],ARGV[3])
         redis.call('ZREMRANGEBYSCORE',KEYS[2],'-inf',ARGV[7])
         redis.call('EXPIRE',KEYS[2],ARGV[5])
-        redis.call('EXPIRE',KEYS[3],ARGV[5])
       end
       if ARGV[11] == '1' then
         if ARGV[8] == '0' then redis.call('DEL',KEYS[4])
         else redis.call('SET',KEYS[4],ARGV[9],'PX',ARGV[8]) end
       end
-      for i = 5, #KEYS, 4 do
+      for i = 6, #KEYS, 5 do
         local previous = redis.call('GET',KEYS[i])
         if previous then
           local prior = cjson.decode(previous)
           if prior.key == ARGV[10] then
-            redis.call('DEL',KEYS[i])
+            local name = redis.call('GET',KEYS[i+4])
+            if name and ARGV[2] ~= '1' then redis.call('SET',KEYS[5],name,'EX',ARGV[5],'NX') end
+            redis.call('DEL',KEYS[i],KEYS[i+4])
             redis.call('ZREM',KEYS[2],prior.id)
             if redis.call('EXISTS',KEYS[i+3]) == 1 then redis.call('HSET',KEYS[i+3],'legacy-key',ARGV[10]) end
           end
         end
         if redis.call('HGET',KEYS[i+3],'legacy-key') == ARGV[10] then
-          if ARGV[2] == '1' then redis.call('DEL',KEYS[i+3])
-          else redis.call('EXPIRE',KEYS[i+3],ARGV[5]) end
+            updateSessions(KEYS[i+3])
         end
         if ARGV[2] == '1' then redis.call('DEL',KEYS[i+1],KEYS[i+2])
         else
@@ -263,9 +302,9 @@ export class Store {
           redis.call('SET',KEYS[i+2],ARGV[9],'EX',ARGV[5])
         end
       end
-      return 1`, keys.length, ...keys, expect, remove ? 1 : 0, record.id, encode({ ...record, owner }),
+      return 1`, keys.length, ...keys, expect, deleting ? 1 : 0, record.id, encode({ ...record, owner }),
     HISTORY, now + HISTORY * 1000, now, scanTtl, encode({ ...scanGrant, owner }), record.key, scanKey ? 1 : 0,
-    this.prefix + 'registration-ip:', maxPerIp, LEASE);
+    this.prefix + 'registration-ip:', maxPerIp, LEASE, removeOffline ? 1 : 0);
   }
   async findProcess({ key }, id) {
     const p = await this.get('process:' + id);
@@ -275,15 +314,40 @@ export class Store {
     const alias = await this.get('process:' + (target || processId(key, id)));
     return alias?.key === key && matchesProcess(alias, id) ? alias : null;
   }
+  // The browser owns this value. Agent snapshots (including those from older nodes) only update the terminal title.
+  async renameProcess({ key, id }, name) {
+    const record = 'process:' + id, field = nameKey(key, id);
+    if (!this.redis) {
+      if (this.local(record)?.key !== key) return false;
+      if (name) this.entries.set(field, { value: name, until: this.entries.get(record).until });
+      else this.entries.delete(field);
+      return true;
+    }
+    return !!await this.redis.eval(`
+      local record = redis.call('GET',KEYS[1])
+      if not record or cjson.decode(record).key ~= ARGV[1] then return 0 end
+      if ARGV[2] == '' then redis.call('DEL',KEYS[2])
+      else
+        local ttl = redis.call('PTTL',KEYS[1])
+        redis.call('SET',KEYS[2],ARGV[2],'PX',math.max(1,ttl))
+      end
+      return 1`, 2, this.prefix + record, this.prefix + field, key, name);
+  }
   async list({ key }) {
-    const belongs = p => p && p.key === key;
     if (!this.redis) {
       return Array.from(this.entries.keys()).filter(k => k.startsWith('process:'))
-        .map(k => this.local(k)).filter(belongs);
+        .map(k => this.local(k)).filter(p => p?.key === key)
+        .map(p => withName(p, this.local(nameKey(key, p.id))));
     }
     const ids = await this.redis.zrangebyscore(this.prefix + 'owner:' + keyIdentity(key), Date.now(), '+inf');
     if (!ids.length) return [];
-    return (await this.redis.mget(ids.map(id => this.prefix + 'process:' + id))).map(decode).filter(belongs);
+    const values = await this.redis.mget(ids.flatMap(id => [this.prefix + 'process:' + id, this.prefix + nameKey(key, id)]));
+    const rows = [];
+    for (let i = 0; i < values.length; i += 2) {
+      const p = decode(values[i]);
+      if (p?.key === key) rows.push(withName(p, values[i + 1]));
+    }
+    return rows;
   }
   close() {
     clearInterval(this.timer);

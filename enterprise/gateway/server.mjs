@@ -138,7 +138,7 @@ export function createGateway(file, redisUrl, env = process.env) {
     const g = await store.session(ref);
     if (!valid(g) || Boolean(g.scope) !== ref.scan) return null;
     // The QR source controls the lifetime of the grant. Its key controls terminal access.
-    if (g.scope && !await store.findProcess(g, g.scope)) return null;
+    if (g.scope && !await store.findProcess(g, g.scope) && !await store.clearedScanSource(g)) return null;
     return { ...g, ref };
   }
   async function principal(req, target) {
@@ -178,6 +178,13 @@ export function createGateway(file, redisUrl, env = process.env) {
     const p = await store.findProcess(g, id);
     if (!canAccess(g, p)) throw fail(404, '找不到进程');
     return p;
+  }
+  async function directoryEdit(req, url) {
+    const grant = await principal(req, url.searchParams.get('target'));
+    if (!grant) throw fail(401, '请登录网关');
+    const body = await jsonBody(req);
+    if (body.identity !== keyIdentity(grant.key)) throw fail(409, '登录账户已变化，请刷新列表后重试。');
+    return { grant, body };
   }
   async function canRestoreTo(source, target) {
     return target == null || matchesProcess(source, target) ||
@@ -303,6 +310,29 @@ export function createGateway(file, redisUrl, env = process.env) {
       const processes = rows.map(p => publicProcess(p === requested ? { ...p, id: target } : p));
       const scope = matchesProcess(requested, g.scope) ? target : (g.scope ?? null);
       return json(res, { identity: keyIdentity(g.key), scope, processes });
+    }
+    const rename = /^\/api\/processes\/([a-f0-9]{64})\/name$/.exec(path);
+    if (req.method === 'PUT' && rename) {
+      const { grant, body } = await directoryEdit(req, url);
+      if (typeof body.name !== 'string' || body.name.length > 128 || /[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(body.name)) {
+        throw fail(400, '名称最多 128 个字符，请使用单行文本。');
+      }
+      const name = body.name.trim();
+      const p = await processFor(grant, rename[1]);
+      if (!await store.renameProcess(p, name)) throw fail(404, '找不到进程');
+      return json(res, { customName: name });
+    }
+    const offline = /^\/api\/processes\/offline(?:\/([a-f0-9]{64}))?$/.exec(path);
+    if (req.method === 'DELETE' && offline) {
+      const { grant: g } = await directoryEdit(req, url);
+      const id = offline[1];
+      const rows = id ? [await processFor(g, id)] : await store.list(g);
+      let removed = 0;
+      for (const p of rows) {
+        if (!online(p) && await store.process(p, { removeOffline: true })) removed++;
+      }
+      if (id && !removed) throw fail(409, '会话状态已变化，请查看最新列表。');
+      return json(res, { removed });
     }
     const match = processPath.exec(path);
     if (req.method === 'GET' && match && match[2] !== 'ws') {

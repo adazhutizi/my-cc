@@ -350,10 +350,14 @@ for (const [cluster, injected] of [[false, false], [false, true], [true, false],
   if (oldStore) {
     const savedDirectory = () => request(b, '/api/processes', 'GET', null, 'mcc=' + oldSession).then(r => r.json());
     assert.deepEqual((await savedDirectory()).processes.map(p => p.id), [oldId]);
+    const renamed = await request(b, '/api/processes/' + oldId + '/name', 'PUT',
+      { identity: keyIdentity(digest(keys[0])), name: '旧会话' }, 'mcc=' + oldSession);
+    assert.equal(renamed.status, 200);
     const existing = await launch('d'.repeat(32), true);
     const currentId = processId(keyIdentity(digest(keys[0])), 'd'.repeat(32));
     assert.equal(existing.data.id, currentId);
     assert.deepEqual((await savedDirectory()).processes.map(p => p.id), [currentId]);
+    assert.equal((await savedDirectory()).processes[0].customName, '旧会话');
     const redirect = await request(b, '/api/scan/redeem', 'POST', { ticket: scanTicket(keys[0], oldId) });
     assert.equal((await redirect.json()).id, currentId);
     const oldTab = () => request(b, '/api/processes?target=' + oldId, 'GET', null, 'mcc-scan=' + oldScanValue);
@@ -571,11 +575,21 @@ for (const [cluster, injected] of [[false, false], [false, true], [true, false],
   const focus = Buffer.from([0x0b, 0]);
   browser.ws.send(focus);
   assert.deepEqual(await first.next(), Buffer.concat([header, focus]));
+  const rename = (processId, name, cookie = owner, target = '') => request(b, '/api/processes/' + processId + '/name'
+    + (target && '?target=' + target), 'PUT', { identity: keyIdentity(digest(keys[0])), name }, cookie);
+  assert.equal((await rename(id, '新名字', '')).status, 401);
+  assert.equal((await rename(separateId, '新名字')).status, 404);
+  assert.equal((await rename(id, '新名字', mixedCookies)).status, 409);
+  for (const invalid of [null, 'x'.repeat(129), 'a\nb']) assert.equal((await rename(id, invalid)).status, 400);
+  assert.deepEqual(await (await rename(id, '  发布终端  ', mixedCookies, id)).json(), { customName: '发布终端' });
   first.ws.send(JSON.stringify({ type:'title', version:1, title:'项目一', attention:1 }));
   const notice = Buffer.from([0x0c, 0, 0, 0, 0, 0, 0, 0, 1]);
   assert.deepEqual(await watcher.next(), notice);
   assert.deepEqual(await browser.next(), notice);
   await until(async () => (await list(owner)).some(p => p.title === '项目一'));
+  const named = await list(scoped);
+  assert.equal(named.find(p => p.id === id).customName, '发布终端');
+  assert.equal(named.find(p => p.id === second.data.id).customName, undefined);
   const closed = once(browser.ws,'close');
   const loggedOut = await request(b, '/api/session', 'DELETE', null, scoped);
   assert.equal(loggedOut.status, 200);
@@ -588,6 +602,13 @@ for (const [cluster, injected] of [[false, false], [false, true], [true, false],
   assert.equal(replacement.data.ticket, ticket);
   first.ws.terminate();
   await until(async () => (await list(owner)).some(p => p.id === id && p.online));
+  assert.equal((await list(owner)).find(p => p.id === id).customName, '发布终端');
+  replacement.ws.send(JSON.stringify({ type: 'title', version: 1, title: '重连后的标题' }));
+  await until(async () => (await list(owner)).some(p => p.id === id && p.title === '重连后的标题'));
+  assert.deepEqual(await (await rename(id, '  ')).json(), { customName: '' });
+  const restoredName = (await list(owner)).find(p => p.id === id);
+  assert.equal(restoredName.customName, undefined);
+  assert.equal(restoredName.title, '重连后的标题');
   const scanBeforeExit = await redeem();
   const beforeExit = await scanBeforeExit.json();
   const siblingUrl = b.replace('http:', 'ws:') + '/p/' + second.data.id + '/ws';
@@ -608,8 +629,41 @@ for (const [cluster, injected] of [[false, false], [false, true], [true, false],
   second.ws.terminate();
   await until(async () => (await list(owner)).some(p => !p.online));
   assert.equal((await redeem(second.data.ticket)).status, 410);
+  assert.equal((await rename(second.data.id, '离线时改名')).status, 200);
   await launch('b'.repeat(32), false);
+  assert.ok((await list(owner)).some(p => p.id === second.data.id && p.online && p.customName === '离线时改名'));
   assert.equal((await redeem(second.data.ticket)).status, 200);
+  const source = await launch('1'.repeat(32), true), idle = await launch('2'.repeat(32), false);
+  const anotherIdle = await launch('4'.repeat(32), false);
+  const foreign = await launch('3'.repeat(32), false, b, keys[1]);
+  const scanCookie = cookieOf(await redeem(source.data.ticket));
+  const mixedCookie = other + '; ' + scanCookie;
+  const clear = (id = '', cookie = owner, target = '') => request(b, '/api/processes/offline'
+    + (id && '/' + id) + (target && '?target=' + target), 'DELETE', { identity: keyIdentity(digest(keys[0])) }, cookie);
+  assert.equal((await clear('', '')).status, 401);
+  assert.equal((await clear(second.data.id)).status, 409);
+  for (const agent of [source, idle, anotherIdle, foreign]) agent.ws.terminate();
+  await until(async () => (await list(owner)).filter(p => !p.online).length === 3);
+  await until(async () => (await list(other)).some(p => p.id === foreign.data.id && !p.online));
+  assert.equal((await clear(foreign.data.id)).status, 404);
+  assert.equal((await rename(source.data.id, '离线终端')).status, 200);
+  assert.equal((await list(owner)).find(p => p.id === source.data.id).customName, '离线终端');
+  assert.deepEqual(await (await clear(idle.data.id)).json(), { removed: 1 });
+  assert.deepEqual(new Set((await list(owner)).map(p => p.id)), new Set([source.data.id, anotherIdle.data.id, second.data.id]));
+  // With two keys in the cookie jar, the mutation must act on the directory the tab displayed.
+  assert.equal((await clear('', mixedCookie)).status, 409);
+  assert.deepEqual(await (await clear('', mixedCookie, source.data.id)).json(), { removed: 2 });
+  assert.equal((await rename(source.data.id, '已删除')).status, 404);
+  assert.deepEqual((await list(scanCookie)).map(p => p.id), [second.data.id]);
+  assert.ok((await list(other)).some(p => p.id === foreign.data.id));
+  assert.deepEqual(await (await clear()).json(), { removed: 0 });
+  const reconnected = await launch('1'.repeat(32), true);
+  assert.equal(reconnected.data.id, source.data.id);
+  assert.equal(reconnected.data.ticket, source.data.ticket);
+  assert.equal((await redeem(source.data.ticket)).status, 200);
+  assert.ok((await list(scanCookie)).some(p => p.id === source.data.id && p.online && !p.customName));
+  reconnected.ws.send(JSON.stringify({ type: 'exit' }));
+  await until(async () => (await request(b, '/api/processes', 'GET', null, scanCookie)).status === 401);
   if (!cluster && !injected) {
     const third = await launch('c'.repeat(32), true);
     const oldScan = cookieOf(await redeem(third.data.ticket));

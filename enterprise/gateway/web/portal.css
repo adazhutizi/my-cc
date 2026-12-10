@@ -54,6 +54,11 @@ label { display: block; font-size: 14px; font-weight: 650; margin-bottom: 9px; }
 .page { padding-block: clamp(35px, 7vh, 76px); }
 .page-heading { justify-content: space-between; gap: 14px; margin-bottom: 30px; }
 .page-heading h1 { font-size: clamp(32px, 3.3vw, 43px); }
+.session-heading { font-size: 16px; margin: 22px 0 10px; }
+.remove-offline { color: #934136; font-size: 14px; padding-block: 7px; flex-shrink: 0; }
+.remove-offline:hover { text-decoration: underline; }
+.remove-offline:disabled { opacity: .55; cursor: wait; }
+#clear-result:not(:empty) { margin-bottom: 16px; color: var(--muted); font-size: 14px; }
 .device { background: #fff; border: 1px solid var(--line); border-radius: 12px; }
 .device { margin-bottom: 16px; overflow: hidden; }
 .device-head { gap: 12px; padding: 12px 20px; background: #ecf1ea; }
@@ -69,6 +74,13 @@ label { display: block; font-size: 14px; font-weight: 650; margin-bottom: 9px; }
 .state::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; background: #39815a; }
 .state.off::before { background: #829087; }
 .row-link { font-size: 13px; min-width: 65px; text-align: right; }
+.rename-session { flex: none; font-size: 13px; padding-block: 7px; }
+#rename-dialog { width: min(24rem, calc(100% - 32px)); padding: 24px; color: var(--ink); border: 1px solid var(--line); border-radius: 12px; }
+#rename-dialog::backdrop { background: rgb(20 38 30 / 38%); }
+#rename-form label { margin-top: 20px; }
+#session-name { width: 100%; padding: 10px 12px; border: 1px solid #a9b8aa; border-radius: 7px; }
+#name-hint { margin-top: 8px; font-size: 13px; color: var(--muted); }
+.dialog-actions { display: flex; justify-content: flex-end; align-items: center; gap: 22px; margin-top: 20px; }
 body.in-terminal > .masthead { display: none; }
 #terminal-view { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

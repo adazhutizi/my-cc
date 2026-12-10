@@ -8,6 +8,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[test]
+fn automatic_qr_without_a_parent_does_not_prompt() {
+    let output = Command::new(env!("CARGO_BIN_EXE_my-cc"))
+        .args(["--qr", "auto"])
+        .env_remove("MCC_QR_SESSION")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("企业终端"), "{error}");
+    assert!(!error.contains("选择终端编号"));
+}
+
 // The Node fixture starts a private gateway and checks the actual browser protocol.
 #[test]
 #[ignore = "requires Node and pnpm --dir enterprise/gateway install && run build"]
@@ -110,6 +123,7 @@ fn check_terminal(cols: u16, rows: u16, shell_lines: u16, late_gateway: bool) ->
         cmd.arg("node");
         cmd.arg(fixture.to_str().unwrap());
         cmd.arg("--child");
+        cmd.arg(env!("CARGO_BIN_EXE_my-cc"));
         let pair = native_pty_system().openpty(PtySize {
             rows,
             cols,
@@ -218,10 +232,24 @@ fn check_terminal(cols: u16, rows: u16, shell_lines: u16, late_gateway: bool) ->
                 !trace.contains("gateway:") && !trace.contains("后台重试"),
                 "gateway printed a diagnostic"
             );
-            ensure!(
-                !running.contains(['█', '▀', '▄']),
-                "a QR was printed after startup"
-            );
+            if late_gateway {
+                let (before, request) = running
+                    .split_once("confirmed:TWO")
+                    .context("missing second reply")?;
+                let (reprint, after) = request
+                    .split_once("confirmed:AUTO")
+                    .context("missing automatic reprint")?;
+                compare_qr(reprint, &qr)?;
+                ensure!(
+                    !before.contains(['█', '▀', '▄']) && !after.contains(['█', '▀', '▄']),
+                    "unsolicited QR"
+                );
+            } else {
+                ensure!(
+                    !running.contains(['█', '▀', '▄']),
+                    "a QR was printed after startup"
+                );
+            }
             Ok(())
         })();
         let _ = agent.kill();

@@ -134,5 +134,6 @@ export const matchesRestore = (p, hash) => p && typeof hash === 'string' && (p.r
 
 export function publicProcess(p) {
   return { id: p.id, device: p.device, program: p.program, title: p.title, started: p.started, online: !!online(p),
+    ...(p.customName && { customName: p.customName }),
     ...(p.supportsAttention && { supportsAttention: true }) };
 }

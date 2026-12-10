@@ -83,3 +83,35 @@ test('手机在后台数天仍可用原扫码会话，退出和 PTY 清理各自
   t.mock.timers.tick(HISTORY * 1000 + 1);
   assert.ok(!await store.session(phone));
 });
+
+test('清除离线快照时保留已续租或已重新注册的终端', async t => {
+  const store = new Store();
+  t.after(() => store.close());
+  const stale = { id: 'one', key: 'key', generation: 'old', lease: 0 };
+  const clear = () => store.process(stale, { removeOffline: true });
+  await store.process(stale);
+  await store.process({ ...stale, lease: Date.now() + 45000 }, { expect: 'old' });
+  assert.equal(await clear(), false);
+  await store.process({ ...stale, generation: 'new' });
+  assert.equal(await clear(), false);
+  assert.equal((await store.get('process:one')).generation, 'new');
+});
+
+test('自定义名称随进程续期，重命名不会延长离线记录的寿命', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const store = new Store();
+  t.after(() => store.close());
+  const p = { id: 'one', key: 'key', generation: 'first', lease: 0 };
+  const day = HISTORY * 1000;
+  await store.process(p);
+  await store.renameProcess(p, '编译');
+  t.mock.timers.tick(day - 1000);
+  await store.process({ ...p, title: '新标题' }, { expect: 'first' });
+  t.mock.timers.tick(day - 1000);
+  assert.equal((await store.list(p))[0].customName, '编译');
+  await store.renameProcess(p, '发布');
+  t.mock.timers.tick(1001);
+  assert.equal(await store.renameProcess(p, '过期'), false);
+  await store.process(p);
+  assert.deepEqual(await store.list(p), [p]);
+});

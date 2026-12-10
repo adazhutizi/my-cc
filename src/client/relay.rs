@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::{
@@ -38,7 +38,7 @@ async fn connected(
     meta: &Metadata,
     info: &mut watch::Receiver<SessionInfo>,
     stop: &mut watch::Receiver<bool>,
-    startup_link: Option<oneshot::Sender<Url>>,
+    scan_link: Option<&watch::Sender<Option<Url>>>,
 ) -> Result<()> {
     let base = &gateway.origin;
     let mut agent = base.join("/agent")?;
@@ -55,23 +55,27 @@ async fn connected(
     let (mut ws, _) = timeout(Duration::from_secs(8), connect_async(req)).await??;
     let initial = info.borrow_and_update().clone();
     let register = json!({"type":"register","instance":meta.instance,"device":meta.device,"program":meta.program,
-        "started":meta.started,"title":initial.title,"attention":initial.attention,"scan":startup_link.is_some()});
+        "started":meta.started,"title":initial.title,"attention":initial.attention,"scan":scan_link.is_some()});
     ws.send(Message::text(register.to_string())).await?;
     let ack = timeout(Duration::from_secs(8), ws.next())
         .await?
         .context("注册未确认")??;
     let ack: Value = serde_json::from_str(ack.to_text()?)?;
     ensure!(ack["type"] == "registered", "注册未确认");
-    if let Some(startup_link) = startup_link {
-        if let Some(ticket) = ack["ticket"].as_str().filter(|s| {
-            s.len() == 32
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-        }) {
-            let mut link = base.clone();
-            link.set_fragment(Some(&format!("scan/{ticket}")));
-            let _ = startup_link.send(link);
-        }
+    if let Some(scan_link) = scan_link {
+        let link = ack["ticket"]
+            .as_str()
+            .filter(|s| {
+                s.len() == 32
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            })
+            .map(|ticket| {
+                let mut link = base.clone();
+                link.set_fragment(Some(&format!("scan/{ticket}")));
+                link
+            });
+        scan_link.send_replace(link);
     }
     let mut streams = HashMap::<u32, tokio::task::AbortHandle>::new();
     let mut tasks = JoinSet::new();
@@ -184,7 +188,7 @@ pub async fn run(
     meta: Metadata,
     mut info: watch::Receiver<SessionInfo>,
     mut stop: watch::Receiver<bool>,
-    mut startup_link: Option<oneshot::Sender<Url>>,
+    scan_link: Option<watch::Sender<Option<Url>>>,
 ) {
     let mut config = Some(gateway);
     let mut delay = 1;
@@ -197,9 +201,12 @@ pub async fn run(
                 &meta,
                 &mut info,
                 &mut stop,
-                startup_link.take(),
+                scan_link.as_ref(),
             )
             .await;
+            if let Some(scan_link) = &scan_link {
+                scan_link.send_replace(None);
+            }
         }
         if *stop.borrow() {
             return;

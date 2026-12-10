@@ -3,6 +3,7 @@
   const rootTitle = document.title;
   const target = () => /^\/p\/([a-f0-9]{64})\/$/.exec(location.pathname)?.[1];
   const path = id => '/p/' + id + '/';
+  const displayName = p => p.customName || p.title || p.program;
   let lastView = '', identity = '', pendingLogin = null, scan = null;
   let checking = null, hadSession = false, loggingOut = false;
   const tabKey = 'mcc.scan.tab', logoutKey = 'mcc.scan.logout';
@@ -68,7 +69,7 @@
     } else {
       unread.add(id);
       paintUnread(id);
-      notifyBackgroundTerminal(p.title || p.program, 'my-cc-' + id);
+      notifyBackgroundTerminal(displayName(p), 'my-cc-' + id);
     }
   }
   // An unopened tab needs only live notifications. Its full terminal stream takes
@@ -97,6 +98,7 @@
   }
   function updateProcesses(rows) {
     processes = new Map(rows.map(p => [p.id, p]));
+    if (renameDialog.open && !processes.has(editing.id)) renameDialog.close();
     for (const id of watchers.keys()) if (!processes.has(id)) syncWatcher(id);
     for (const id of unread) if (!processes.has(id)) unread.delete(id);
     for (const id of lastAttention.keys()) if (!processes.has(id)) lastAttention.delete(id);
@@ -131,6 +133,7 @@
     return el;
   }
   function show(view) {
+    if (view !== 'list' && renameDialog.open) renameDialog.close();
     for (const id of ['login', 'list', 'terminal', 'status']) $(id + '-view').hidden = id !== view;
     document.body.classList.toggle('in-terminal', view === 'terminal');
     if (view === 'terminal') syncViewport();
@@ -193,32 +196,101 @@
     if (current !== id) history.pushState({ scanId: scan.id, processId: id }, '', scan.url);
     refresh();
   }
+  function directoryQuery() {
+    return location.href === scan?.url && scan.id ? '?target=' + scan.id : '';
+  }
+  const renameDialog = $('rename-dialog'), nameInput = $('session-name');
+  let editing;
+  function editName(p) {
+    editing = { id: p.id, identity, url: '/api/processes/' + p.id + '/name' + directoryQuery() };
+    nameInput.value = p.customName || '';
+    nameInput.placeholder = p.title || p.program;
+    $('name-error').textContent = '';
+    $('save-name').disabled = false;
+    renameDialog.showModal();
+    nameInput.select();
+  }
+  $('cancel-name').onclick = () => renameDialog.close();
+  $('rename-form').onsubmit = async e => {
+    e.preventDefault();
+    const edit = editing, save = $('save-name');
+    if (save.disabled) return;
+    save.disabled = true;
+    $('name-error').textContent = '';
+    try {
+      await api(edit.url, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identity: edit.identity, name: nameInput.value }) });
+      if (editing === edit && renameDialog.open) renameDialog.close();
+      checking?.controller.abort();
+      await refresh();
+    } catch (err) {
+      if (editing === edit) $('name-error').textContent = err.code ? err.message : '保存失败，请检查连接后重试。';
+    } finally {
+      if (editing === edit) save.disabled = false;
+    }
+  };
+  async function removeOffline(button, id) {
+    const owner = identity, result = $('clear-result');
+    button.disabled = true;
+    result.textContent = '';
+    try {
+      const url = '/api/processes/offline' + (id ? '/' + id : '') + directoryQuery();
+      const { removed } = await api(url, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ identity: owner }) });
+      if (identity === owner) result.textContent = removed ? '已清除 ' + removed + ' 个离线会话。' : '当前没有离线会话可清除。';
+    } catch (err) {
+      if (identity === owner) result.textContent = err.code ? err.message : '清除失败，请检查连接后重试。';
+    } finally {
+      button.disabled = false;
+      checking?.controller.abort();
+      await refresh();
+    }
+  }
+  $('clear-offline').onclick = e => removeOffline(e.currentTarget);
   function list(rows) {
+    const online = rows.filter(p => p.online), offline = rows.filter(p => !p.online);
+    const devices = new Set(rows.map(p => p.device));
+    $('device-list').replaceChildren();
+    $('summary').textContent = rows.length ? devices.size + ' 台设备 · ' + online.length + ' 个在线'
+      : '还没有连接的进程。请在配置好网关的工作设备上运行 my-cc --mode enterprise。';
+    $('clear-offline').hidden = !offline.length;
+    for (const [sessions, label] of [[online, '在线会话'], [offline, '离线会话']]) {
+      if (online.length && offline.length) $('device-list').append(node('h2', label, 'session-heading'));
+      appendDevices(sessions);
+    }
+    show('list');
+  }
+  function appendDevices(rows) {
     const devices = new Map();
     for (const p of rows) {
       if (!devices.has(p.device)) devices.set(p.device, []);
       devices.get(p.device).push(p);
     }
-    $('device-list').replaceChildren();
-    $('summary').textContent = rows.length ? devices.size + ' 台设备 · ' + rows.filter(p => p.online).length + ' 个在线'
-      : '还没有连接的进程。请在配置好网关的工作设备上运行 my-cc --mode enterprise。';
     for (const [device, processes] of devices) {
       const card = node('article', '', 'device'), header = node('div', '', 'device-head');
       header.append(node('span', '', 'monitor'), node('h2', device));
       card.append(header);
       for (const p of processes) {
         const row = node('div', '', 'process-row'), info = node('div', '', 'process-info');
-        info.append(node('strong', p.title || p.program), node('small', p.program + ' · ' + new Date(p.started * 1000).toLocaleString() + ' · ' + p.id.slice(-8)));
-        row.append(info, node('span', p.online ? '在线' : '离线', 'state' + (p.online ? '' : ' off')));
+        const name = displayName(p), rename = node('button', '重命名', 'link rename-session');
+        rename.type = 'button';
+        rename.setAttribute('aria-label', '重命名会话 ' + name + ' · ' + p.id.slice(-8));
+        rename.onclick = () => editName(p);
+        info.append(node('strong', name), node('small', p.program + ' · ' + new Date(p.started * 1000).toLocaleString() + ' · ' + p.id.slice(-8)));
+        row.append(info, node('span', p.online ? '在线' : '离线', 'state' + (p.online ? '' : ' off')), rename);
         if (p.online) {
           const link = node('a', '进入终端 →', 'link row-link');
           link.href = sessionUrl(p.id); link.dataset.processId = p.id; row.append(link);
+        } else {
+          const button = node('button', '删除', 'remove-offline row-link');
+          button.type = 'button';
+          button.setAttribute('aria-label', '删除离线会话 ' + name + ' · ' + p.id.slice(-8));
+          button.onclick = () => removeOffline(button, p.id);
+          row.append(button);
         }
         card.append(row);
       }
       $('device-list').append(card);
     }
-    show('list');
   }
   function activate(frame, focus) {
     if (frame.inert || !frame.isConnected) return;
@@ -252,22 +324,24 @@
     activate(frame, true);
   }
   function terminal(current, rows) {
-    const title = current.title || current.program;
+    const title = displayName(current);
     const strip = $('session-strip'), select = $('session-select');
     const scroll = strip.scrollLeft;
     strip.replaceChildren(); select.replaceChildren();
-    const groups = new Map(), names = new Map();
-    const groupKey = p => JSON.stringify([p.device, p.title || p.program]);
+    let group, previousProcess;
+    const names = new Map();
+    const groupKey = p => JSON.stringify([p.device, displayName(p)]);
     for (const p of rows) names.set(groupKey(p), (names.get(groupKey(p)) || 0) + 1);
     for (const p of rows) {
-      const name = p.title || p.program;
-      if (!groups.has(p.device)) {
-        const group = document.createElement('optgroup');
-        group.label = p.device; groups.set(p.device, group); select.append(group);
+      const name = displayName(p);
+      if (!previousProcess || p.device !== previousProcess.device || p.online !== previousProcess.online) {
+        group = document.createElement('optgroup');
+        group.label = p.online ? p.device : p.device + '（离线）'; select.append(group);
       }
+      previousProcess = p;
       const option = new Option(name + ' · ' + p.id.slice(-8), p.id);
       option.dataset.label = option.text;
-      option.disabled = !p.online; groups.get(p.device).append(option);
+      option.disabled = !p.online; group.append(option);
       if (!p.online && p.id !== current.id) continue;
       const link = node('a', '');
       link.href = sessionUrl(p.id); link.dataset.processId = p.id; link.title = name + ' · ' + p.device;
@@ -374,9 +448,9 @@
       unauthorizedSince = null;
       if (next && id) history.replaceState(null, '', path(id));
       const key = data.identity ?? JSON.stringify([data.owner, data.scope]);
-      if (identity !== key) { updateProcesses([]); host.replaceChildren(); identity = key; }
+      if (identity !== key) { updateProcesses([]); host.replaceChildren(); $('clear-result').textContent = ''; identity = key; }
       $('logout').hidden = false;
-      const rows = data.processes.sort((a, b) => a.device.localeCompare(b.device) || a.started - b.started || a.id.localeCompare(b.id));
+      const rows = data.processes.sort((a, b) => Number(b.online) - Number(a.online) || a.device.localeCompare(b.device) || a.started - b.started || a.id.localeCompare(b.id));
       updateProcesses(rows);
       if (source && id && id !== source && !rows.some(p => p.id === id)) id = source;
       const frame = activeFrame();
@@ -438,7 +512,7 @@
       const recover = e.submitter === $('recover-scan');
       const result = recover ? await post('/api/scan/link', { key, target: id || (picker.hidden ? null : picker.value) }) : await post('/api/session', { key });
       if (result.processes) {
-        picker.replaceChildren(...result.processes.map(p => new Option((p.title || p.program) + ' · ' + p.device + ' · ' + p.id.slice(-8), p.id)));
+        picker.replaceChildren(...result.processes.map(p => new Option(displayName(p) + ' · ' + p.device + ' · ' + p.id.slice(-8), p.id)));
         picker.hidden = !result.processes.length;
         $('login-error').textContent = picker.hidden ? '这把密钥当前没有在线终端。' : '选择要找回链接的终端，再点「找回扫码链接」。';
         if (!picker.hidden) picker.focus();

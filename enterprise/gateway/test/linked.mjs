@@ -42,7 +42,13 @@ if (process.argv[2] === '--shell') {
   process.exitCode = child.status ?? 1;
 } else if (process.argv[2] === '--child') {
   process.stdout.write('\x1b]2;MCC title\x07\r\nMCC-READY\r\n');
-  createInterface({ input: process.stdin }).on('line', text => console.log('confirmed:' + text.toUpperCase()));
+  createInterface({ input: process.stdin }).on('line', text => {
+    if (text === 'auto') {
+      const child = spawnSync(process.argv[3], ['--qr', 'auto'], { stdio: ['ignore', 'inherit', 'inherit'], timeout: 5000 });
+      assert.equal(child.status, 0, 'automatic QR command failed');
+    }
+    console.log('confirmed:' + text.toUpperCase());
+  });
 } else {
   const deadline = setTimeout(() => { console.error('real PTY verification timed out'); process.exit(1); }, 50000);
   console.info = () => {}; // stdout is the handshake with the PTY test driver.
@@ -133,6 +139,17 @@ if (process.argv[2] === '--shell') {
     cookie = resumed.headers.getSetCookie()[0].split(';')[0];
     while (!(await processes(cookie)).some(p => p.id === id && p.online && p.title === 'MCC title')) await sleep(100);
     await exchange('two', seq);
+    if (lateGateway) {
+      const sibling = new WebSocket(origin.replace('http:', 'ws:') + '/agent', { headers: { Authorization: 'Bearer ' + key } });
+      try {
+        await once(sibling, 'open');
+        sibling.send(JSON.stringify({ type: 'register', instance: '0'.repeat(32), device: 'another device', program: 'shell', started: 1 }));
+        assert.equal(JSON.parse((await once(sibling, 'message'))[0]).type, 'registered');
+        await exchange('auto', seq);
+      } finally {
+        sibling.terminate();
+      }
+    }
     const refreshed = await exchange('three', 0);
     assert.deepEqual(await positionIn(refreshed, 'MCC-READY'), firstLine, 'refreshed screen differs');
     clearTimeout(deadline);

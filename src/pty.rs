@@ -33,6 +33,16 @@ pub struct PtyProcess {
 
 impl PtyProcess {
     pub fn spawn(command: &str, args: &[String], rows: u16, cols: u16) -> Result<Self> {
+        Self::spawn_with_env(command, args, rows, cols, &[])
+    }
+
+    pub(crate) fn spawn_with_env(
+        command: &str,
+        args: &[String],
+        rows: u16,
+        cols: u16,
+        env: &[(&str, &str)],
+    ) -> Result<Self> {
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
             rows,
@@ -63,6 +73,9 @@ impl PtyProcess {
         cmd.cwd(std::env::current_dir()?);
         for (k, v) in std::env::vars_os() {
             cmd.env(&k, &v);
+        }
+        for &(key, value) in env {
+            cmd.env(key, value);
         }
 
         let child = pair.slave.spawn_command(cmd)?;

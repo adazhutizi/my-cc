@@ -132,17 +132,23 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
   });
   await gateway.listen();
 
-  async function register(program) {
+  async function register(program, device = "workstation") {
     const agent = new WebSocket("ws://127.0.0.1:" + port + "/agent", { headers: { Authorization: "Bearer " + key } });
     agents.push(agent);
     await once(agent, "open");
     const registered = once(agent, "message");
-    agent.send(JSON.stringify({ type: "register", instance: randomBytes(16).toString("hex"), device: "workstation", program, started: 1, scan: true, attention: 0 }));
+    agent.send(JSON.stringify({ type: "register", instance: randomBytes(16).toString("hex"), device, program, started: 1, scan: true, attention: 0 }));
     const { id, ticket } = JSON.parse((await registered)[0]);
     const session = { url: origin + "/p/" + id + "/", scanUrl: origin + "/#scan/" + ticket, id, ticket, input: "" };
     let version = 0;
     session.focus = [];
+    session.disconnect = () => {
+      const closed = once(agent, "close");
+      agent.terminate();
+      return closed;
+    };
     session.alert = () => agent.send(JSON.stringify({ type: "title", title: program, version: ++version, attention: version }));
+    session.setTitle = title => agent.send(JSON.stringify({ type: "title", title, version: ++version }));
     agent.on("message", (data, binary) => {
       if (binary) {
         if (data[4] === 0x02) session.input += data.subarray(5).toString();
@@ -173,6 +179,48 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
   await page.goto(origin);
   await page.fill("#personal-key", key);
   await page.click("#login-form button");
+  await t.test("目录将不同设备的在线会话排在前面，并可逐个或一键清除离线会话", async () => {
+    const first = await register("idle-first", "a-laptop"), second = await register("idle-second");
+    await Promise.all([first.disconnect(), second.disconnect()]);
+    await page.reload();
+    await expect(page.locator(".process-row .state")).toHaveText(["在线", "在线", "离线", "离线"]);
+    await page.getByRole("button", { name: /删除离线会话 idle-first/ }).click();
+    await expect(page.locator(".process-row .state.off")).toHaveCount(1);
+    await expect(page.getByRole("button", { name: /删除离线会话 idle-second/ })).toBeVisible();
+    await page.getByRole("button", { name: "清除全部离线会话" }).click();
+    await expect(page.locator(".process-row")).toHaveCount(2);
+    await page.reload();
+    await expect(page.locator(".process-row .state")).toHaveText(["在线", "在线"]);
+    await expect(page.locator("#clear-offline")).toBeHidden();
+  });
+  await t.test("同名会话可分别命名，清空后恢复最新终端标题", async () => {
+    const row = page.locator(".process-row").filter({ has: page.locator('a[data-process-id="' + shell.id + '"]') });
+    const input = page.getByLabel("自定义名称");
+    shell.setTitle("editor");
+    await page.reload();
+    await expect(page.locator(".process-info strong")).toHaveText(["editor", "editor"]);
+    await row.getByRole("button", { name: /重命名/ }).click();
+    await input.fill("生产日志");
+    await page.getByRole("button", { name: "保存" }).click();
+    await expect(row.locator("strong")).toHaveText("生产日志");
+    shell.setTitle("部署完成");
+    await page.reload();
+    await expect(row.locator("strong")).toHaveText("生产日志");
+    await expect(page.locator(".process-info strong", { hasText: /^editor$/ })).toHaveCount(1);
+    await row.getByRole("link").click();
+    await expect(page).toHaveTitle("生产日志 · workstation");
+    await expect(page.locator('#session-strip [aria-current] strong')).toHaveText("生产日志");
+    await expect(page.locator("#session-select option:checked")).toContainText("生产日志");
+    await page.getByRole("link", { name: "返回我的进程" }).click();
+    await row.getByRole("button", { name: /重命名/ }).click();
+    await expect(input).toHaveValue("生产日志");
+    await input.fill("");
+    await input.press("Enter");
+    await expect(row.locator("strong")).toHaveText("部署完成");
+    shell.setTitle("shell");
+    await page.reload();
+    await expect(row.locator("strong")).toHaveText("shell");
+  });
   await page.locator('#device-list a[href="/p/' + shell.id + '/"]').click();
 
   const bar = page.locator(".terminal-top");

@@ -16,7 +16,21 @@
         <p class="error" id="login-error" role="alert"></p><button class="primary enter">登录网关 <span>→</span></button>
         <select id="recovery-process" aria-label="选择要找回扫码链接的终端" hidden></select>
         <button class="link" id="recover-scan" type="submit">找回扫码链接</button></form></div></section>
-    <section id="list-view" class="page" hidden><div class="page-heading"><div><h1>我的进程</h1><p id="summary" class="intro"></p></div></div><div id="device-list"></div></section>
+    <section id="list-view" class="page" hidden>
+      <div class="page-heading"><div><h1>我的进程</h1><p id="summary" class="intro"></p></div>
+        <button type="button" id="clear-offline" class="remove-offline" hidden>清除全部离线会话</button></div>
+      <p id="clear-result" role="status"></p><div id="device-list"></div>
+      <dialog id="rename-dialog" aria-labelledby="rename-heading">
+        <form id="rename-form">
+          <h2 id="rename-heading">重命名会话</h2>
+          <label for="session-name">自定义名称</label>
+          <input id="session-name" type="text" maxlength="128" autocomplete="off" aria-describedby="name-hint" autofocus>
+          <p id="name-hint">留空并保存，即可恢复跟随终端标题。</p>
+          <p id="name-error" class="error" role="alert"></p>
+          <div class="dialog-actions"><button type="button" id="cancel-name">取消</button><button type="submit" id="save-name" class="primary">保存</button></div>
+        </form>
+      </dialog>
+    </section>
     <section id="terminal-view" aria-labelledby="terminal-title" hidden><h1 id="terminal-title" class="sr-only"></h1>
       <div class="terminal-top"><a class="workbench-back link" href="/" aria-label="返回我的进程"><span>←</span><span>我的进程</span></a>
         <nav id="session-strip" aria-label="在线终端会话"></nav>
