@@ -285,6 +285,7 @@
         row.append(info, node('span', p.online ? '在线' : '离线', 'state' + (p.online ? '' : ' off')), rename);
         if (p.online) {
           const link = node('a', '进入终端 →', 'link row-link');
+          link.setAttribute('aria-label', '进入终端 ' + name + ' · ' + p.id.slice(-8));
           link.href = sessionUrl(p.id); link.dataset.processId = p.id; row.append(link);
         } else {
           const button = node('button', '删除', 'remove-offline row-link');

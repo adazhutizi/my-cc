@@ -180,7 +180,7 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
   await page.goto(origin);
   await page.fill("#personal-key", key);
   await page.click("#login-form button");
-  await t.test("启动文件夹显示在名称下方，长名称在手机和桌面均不遮挡操作", async () => {
+  await t.test("长启动目录不遮挡操作，手机点卡片留白、桌面点目录均可进入会话", async () => {
     const row = page.locator(".process-row").filter({ has: page.locator('a[data-process-id="' + shell.id + '"]') });
     const folder = row.locator(".process-folder bdi");
     await expect(folder).toHaveText(longFolder);
@@ -197,6 +197,15 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
           (box.right <= action.left || box.bottom <= action.top);
       });
       assert.ok(fits, "folder layout at " + width + "px");
+      if (width === 320) {
+        await row.tap({ position: { x: 6, y: 6 } });
+      } else {
+        const box = await folder.boundingBox();
+        await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      }
+      await expect(page).toHaveURL(shell.url);
+      await page.getByRole("link", { name: "返回我的进程" }).click();
+      await expect(folder).toBeVisible();
     }
     await page.setViewportSize({ width: 390, height: 844 });
   });
@@ -205,7 +214,10 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
     await Promise.all([first.disconnect(), second.disconnect()]);
     await page.reload();
     await expect(page.locator(".process-row .state")).toHaveText(["在线", "在线", "离线", "离线"]);
-    await expect(page.locator(".process-row").filter({ hasText: "idle-first" }).locator(".process-folder bdi")).toHaveText("归档");
+    const offline = page.locator(".process-row").filter({ hasText: "idle-first" });
+    await expect(offline.locator(".process-folder bdi")).toHaveText("归档");
+    await offline.tap({ position: { x: 6, y: 6 } });
+    await expect(page).toHaveURL(origin + "/");
     await page.getByRole("button", { name: /删除离线会话 idle-first/ }).click();
     await expect(page.locator(".process-row .state.off")).toHaveCount(1);
     await expect(page.getByRole("button", { name: /删除离线会话 idle-second/ })).toBeVisible();
@@ -221,8 +233,9 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
     shell.setTitle("editor");
     await page.reload();
     await expect(page.locator(".process-info strong")).toHaveText(["editor", "editor"]);
-    await row.getByRole("button", { name: /重命名/ }).click();
+    await row.getByRole("button", { name: /重命名/ }).tap();
     await input.fill("生产日志");
+    await expect(page).toHaveURL(origin + "/");
     await page.getByRole("button", { name: "保存" }).click();
     await expect(row.locator("strong")).toHaveText("生产日志");
     shell.setTitle("部署完成");
@@ -243,7 +256,7 @@ test("网关终端在软键盘显隐时保留会话、输入焦点和草稿", { 
     await page.reload();
     await expect(row.locator("strong")).toHaveText("shell");
   });
-  await page.locator('#device-list a[href="/p/' + shell.id + '/"]').click();
+  await page.locator('#device-list a[href="/p/' + shell.id + '/"]').press("Enter");
 
   const bar = page.locator(".terminal-top");
   const frame = page.locator('#terminal-host iframe[data-process-id="' + shell.id + '"]');

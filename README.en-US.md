@@ -72,14 +72,26 @@ personal_key = "<your own random key, 32 to 512 printable ASCII characters>"
 
 On macOS and Linux, initialization and startup both use `~/.config/my-cc/gateway.toml` by default. When `XDG_CONFIG_HOME` is an absolute path, both use `$XDG_CONFIG_HOME/my-cc/gateway.toml`. Only the owner can access the newly created configuration directory and key file. Windows uses `%APPDATA%\my-cc\gateway.toml` by default. On all platforms, `--config` takes precedence over `MCC_CONFIG`, which overrides the default.
 
+### Start my-cc with your terminal
+
+Set `my-cc --autostart first` as your terminal profile’s startup command (for example, **Command line** in a Windows Terminal profile), or invoke it directly from your interactive shell’s startup file. When the shell started by `my-cc` runs the command again, it returns silently so the shell can finish loading its configuration.
+
+| Startup command | Enterprise terminal QR code |
+|---|---|
+| `my-cc --autostart always` | Wait up to one second for the scan link at startup and display its code when available. This is also the default for bare `--autostart`. |
+| `my-cc --autostart never` | Skip the startup code. Run `my-cc --qr auto` to display it later. |
+| `my-cc --autostart first` | Show the code if no other `my-cc` process is running locally. After all such processes exit, the next launch qualifies again. |
+
+Only `first` checks local processes, and only when the terminal can display a startup code. The client configuration or `--mode` still selects personal or enterprise mode.
+
 ### Mobile access and session switching
 
 - **Open and bookmark a terminal.** Scanning a QR code opens the terminal that displayed it. Anyone with the complete link can view and operate all online terminals registered with the same personal key. The browser keeps the original `/#scan/…` address when you switch terminals. The bookmark works while the original terminal is online and its key is valid.
 - **Show the QR code again.** Run `my-cc --qr auto` inside the enterprise terminal or one of its child shells to display that session’s original QR code on the workstation. From a separate terminal, run `my-cc --qr` to choose an online session by number.
 - **Recover the original link on your phone.** If the phone only has an older process URL or the login page, enter the personal key used to start the terminal and tap **找回扫码链接** (Recover scan link). Choose a terminal if prompted.
-- **Switch terminals.** After scanning or signing in with your key, tap a session name above the bottom status bar to switch. The strip hides while the keyboard is open or reading mode is active.
+- **Open and switch terminals.** In **我的进程** (My processes), tap an online session’s name, starting folder, status, or the empty space on its card to open that terminal. Once inside, tap a session name above the bottom status bar to switch terminals. The strip hides while the keyboard is open or reading mode is active.
 - **Find a session by its starting folder.** After updating the gateway and workstation client, open **我的进程** (My processes) to see the starting folder beneath each new session’s name. If you launch `my-cc` from `/work/api`, the client sends only `api` to the gateway. The list still shows `api` after you change directories or reconnect.
-- **Tell sessions with the same title apart.** In **我的进程** (My processes), tap **重命名** (Rename) beside a session. Browsers signed in with the same key show the custom name even when the terminal changes its title or reconnects. Clear the name and save to follow the current terminal title again.
+- **Tell sessions with the same title apart.** Tap **重命名** (Rename) on the card to edit the name from the list. Once you save, browsers signed in with the same key show the custom name even when the terminal changes its title or reconnects. Clear the name and save to follow the current terminal title again.
 - **Clear offline sessions.** My processes lists online sessions first and groups sessions by device. Offline records are kept for up to 24 hours. Tap **删除** (Delete) beside one session or **清除全部离线会话** (Clear all offline sessions). Clearing a record also clears its custom name. The terminal reappears in the list when it reconnects.
 
 Administrators can run the gateway with Node.js 24+ and pnpm or start a single HTTP container with its defaults. The in-memory gateway groups terminals by personal key. Behind a reverse proxy, it reads the client IP and public address from forwarding headers automatically. Multiple instances can share state through Redis. [Gateway setup guide](enterprise/README.md) · [Docker deployment](enterprise/README.md#docker)
@@ -108,6 +120,7 @@ To receive system notifications when the page is in the background or its window
 | `--init <gateway>` | Off | Create an enterprise config and personal key. Can be used with `--config`. |
 | `--qr` | Off | Display the QR code for an online enterprise terminal. Can be used with `--config`. |
 | `--qr auto` | Off | Display the enclosing enterprise session’s QR code using its existing gateway connection. |
+| `--autostart [always\|never\|first]` | Off | Start with the terminal, return immediately inside a managed session, and select a startup QR policy. |
 | `--port` | `8080` | Personal web server port |
 | `--token` | None | Personal WebSocket authentication token |
 

@@ -1,3 +1,4 @@
+mod autostart;
 mod config;
 mod enterprise;
 mod qr;
@@ -14,6 +15,7 @@ use tokio::sync::watch;
 use crate::server::run_server;
 use crate::session::{default_command, run_client, TerminalSession};
 use crate::terminal::ConsoleMode;
+use autostart::StartupQr;
 use config::{Launch, Mode};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -30,6 +32,9 @@ pub struct ClientOptions {
     /// 查看在线企业终端的二维码，使用 --qr auto 直接显示所在会话
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "select", conflicts_with_all = ["mode", "port", "token", "command"])]
     qr: Option<QrMode>,
+    /// 随终端启动并选择二维码策略。在已有 my-cc 会话内直接返回。
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "always", value_name = "QR", conflicts_with_all = ["init", "qr"])]
+    autostart: Option<StartupQr>,
     /// 覆盖配置文件中的 mode，两处均未设置时使用 personal
     #[arg(long, value_enum)]
     mode: Option<Mode>,
@@ -46,6 +51,9 @@ pub struct ClientOptions {
 
 impl ClientOptions {
     pub fn run(self, command: Option<String>, args: Vec<String>) -> Result<()> {
+        if self.autostart.is_some() && std::env::var_os(qr_host::SESSION_ENV).is_some() {
+            return Ok(());
+        }
         let config_path = self.config.or_else(config::config_path);
         if let Some(address) = self.init {
             let path = config_path.context("无法确定配置路径，请使用 --config 指定文件")?;
@@ -63,8 +71,13 @@ impl ClientOptions {
         }
         let launch = config::select(self.mode, config_path)?;
         let command = command.unwrap_or_else(default_command);
+        let local_qr = io::stderr().is_terminal();
+        // Decide before spawning the shell: its startup file may invoke my-cc again.
+        let print_qr = matches!(launch, Launch::Enterprise { .. })
+            && local_qr
+            && self.autostart.unwrap_or(StartupQr::Always).should_print();
         run_client(async move {
-            let host = if io::stderr().is_terminal() {
+            let host = if local_qr {
                 qr_host::Host::bind().await.ok()
             } else {
                 None
@@ -84,7 +97,6 @@ impl ClientOptions {
             if let Some(host) = host {
                 tokio::spawn(host.serve(session.bus().clone(), link_rx));
             }
-            let console = ConsoleMode::detect();
             match launch {
                 Launch::Personal => {
                     drop(link_tx);
@@ -94,10 +106,19 @@ impl ClientOptions {
                             log::error!("server error: {err}");
                         }
                     });
-                    session.run(console).await
+                    session.run(ConsoleMode::detect()).await
                 }
                 Launch::Enterprise { path, gateway } => {
-                    enterprise::run(session, &command, &cwd, console, path, gateway, link_tx).await
+                    enterprise::run(
+                        session,
+                        &command,
+                        &cwd,
+                        path,
+                        gateway,
+                        local_qr.then_some(link_tx),
+                        print_qr,
+                    )
+                    .await
                 }
             }
         })

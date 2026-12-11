@@ -1,6 +1,5 @@
 use std::{
     ffi::OsStr,
-    io::{self, IsTerminal},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -19,10 +18,10 @@ pub(super) async fn run(
     session: TerminalSession,
     command: &str,
     cwd: &Path,
-    mode: ConsoleMode,
     path: PathBuf,
     gateway: Gateway,
-    link_tx: watch::Sender<Option<Url>>,
+    scan_link: Option<watch::Sender<Option<Url>>>,
+    print_qr: bool,
 ) -> Result<()> {
     let meta = relay::Metadata {
         instance: format!("{:032x}", rand::random::<u128>()),
@@ -43,15 +42,18 @@ pub(super) async fn run(
         started: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
     };
     let bus = session.bus();
+    let mode = ConsoleMode::detect();
     let console = mode.enter()?;
-    let show_qr = io::stderr().is_terminal();
-    if mode == ConsoleMode::Interactive && show_qr {
+    if mode == ConsoleMode::Interactive && scan_link.is_some() {
         // Seed the replay before either the gateway or the child can publish output.
         record_startup_cursor(bus).await;
     }
     let info = bus.track_session();
     let (stop, stop_rx) = watch::channel(false);
-    let mut link_rx = link_tx.subscribe();
+    let startup_link = scan_link
+        .as_ref()
+        .filter(|_| print_qr)
+        .map(watch::Sender::subscribe);
     let uplink = tokio::spawn(relay::run(
         path,
         gateway,
@@ -59,9 +61,9 @@ pub(super) async fn run(
         meta,
         info,
         stop_rx,
-        show_qr.then_some(link_tx),
+        scan_link,
     ));
-    if show_qr {
+    if let Some(mut link_rx) = startup_link {
         // Later registrations update the link for explicit reprints only.
         if let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(1), link_rx.changed()).await {
             let link = link_rx.borrow().clone();

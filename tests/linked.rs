@@ -21,21 +21,41 @@ fn automatic_qr_without_a_parent_does_not_prompt() {
     assert!(!error.contains("选择终端编号"));
 }
 
+#[test]
+fn autostart_in_a_managed_shell_returns_before_loading_config() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let invalid = dir.path().join("gateway.toml");
+    std::fs::write(&invalid, "[")?;
+    for policy in [None, Some("always"), Some("never"), Some("first")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_my-cc"))
+            .arg("--autostart")
+            .args(policy)
+            .arg("--config")
+            .arg(&invalid)
+            .env("MCC_QR_SESSION", "unavailable")
+            .output()?;
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    }
+    Ok(())
+}
+
 // The Node fixture starts a private gateway and checks the actual browser protocol.
 #[test]
 #[ignore = "requires Node and pnpm --dir enterprise/gateway install && run build"]
 fn real_terminal_and_scan() -> Result<()> {
     for (cols, rows, shell_lines) in [(150, 64, 4), (32, 70, 6), (32, 24, 12), (80, 30, 0)] {
-        check_terminal(cols, rows, shell_lines, false).with_context(|| {
+        check_terminal(cols, rows, shell_lines, false, None).with_context(|| {
             format!("terminal {cols}x{rows}, {shell_lines} preceding shell lines")
         })?;
     }
-    check_terminal(100, 40, 0, true).context("gateway unavailable until after the child paints")
+    check_terminal(100, 40, 0, true, None)
+        .context("gateway unavailable until after the child paints")?;
+    check_terminal(100, 40, 0, false, Some("never")).context("manual QR after a quiet startup")
 }
 
-fn check_reprinted_qr(config: &str, expected: &str) -> Result<()> {
-    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_my-cc"));
-    cmd.args(["--config", config, "--qr"]);
+fn terminal_output(mut cmd: CommandBuilder) -> Result<String> {
+    cmd.env_remove("MCC_QR_SESSION");
     let pair = native_pty_system().openpty(PtySize {
         rows: 80,
         cols: 150,
@@ -77,7 +97,13 @@ fn check_reprinted_qr(config: &str, expected: &str) -> Result<()> {
     }
     drop(pair.master);
     let bytes = rx.recv_timeout(Duration::from_secs(3))?;
-    let text = String::from_utf8_lossy(&bytes);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn check_reprinted_qr(config: &str, expected: &str) -> Result<()> {
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_my-cc"));
+    cmd.args(["--config", config, "--qr"]);
+    let text = terminal_output(cmd)?;
     ensure!(
         !text.contains("http://") && !text.contains("/#scan/"),
         "QR command printed the link"
@@ -95,13 +121,23 @@ fn compare_qr(mut text: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_terminal(cols: u16, rows: u16, shell_lines: u16, late_gateway: bool) -> Result<()> {
+fn check_terminal(
+    cols: u16,
+    rows: u16,
+    shell_lines: u16,
+    late_gateway: bool,
+    startup: Option<&str>,
+) -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture = root.join("enterprise/gateway/test/linked.mjs");
     let mut command = Command::new("node");
     command.arg(&fixture);
     if late_gateway {
         command.arg("--late-gateway");
+    }
+    let manual_qr = late_gateway || startup == Some("never");
+    if manual_qr {
+        command.arg("--manual-qr");
     }
     let mut node = command
         .stdin(Stdio::piped())
@@ -113,11 +149,15 @@ fn check_terminal(cols: u16, rows: u16, shell_lines: u16, late_gateway: bool) ->
         stdout.read_line(&mut path)?;
         let mut cmd = CommandBuilder::new("node");
         cmd.cwd(fixture.parent().unwrap());
+        cmd.env_remove("MCC_QR_SESSION");
         cmd.env("RUST_LOG", "trace");
         cmd.arg(&fixture);
         cmd.arg("--shell");
         cmd.arg(shell_lines.to_string());
         cmd.arg(env!("CARGO_BIN_EXE_my-cc"));
+        if let Some(policy) = startup {
+            cmd.args(["--autostart", policy]);
+        }
         cmd.arg("--config");
         cmd.arg(path.trim());
         cmd.arg("--");
@@ -196,7 +236,7 @@ fn check_terminal(cols: u16, rows: u16, shell_lines: u16, late_gateway: bool) ->
             );
             let qr = QrCode::new(url.trim())?.render::<Dense1x2>().build();
             ensure!(
-                text.contains('█') != late_gateway,
+                text.contains('█') != manual_qr,
                 "unexpected startup QR state"
             );
             #[cfg(unix)]
@@ -206,8 +246,26 @@ fn check_terminal(cols: u16, rows: u16, shell_lines: u16, late_gateway: bool) ->
                     "lost input during cursor query"
                 );
             }
-            if late_gateway {
+            if manual_qr {
                 check_reprinted_qr(path.trim(), &qr)?;
+                // The original launcher is still running, independently of these two terminals.
+                for (policy, expect_qr) in [("first", false), ("always", true)] {
+                    let mut sibling = CommandBuilder::new(env!("CARGO_BIN_EXE_my-cc"));
+                    sibling.args([
+                        "--autostart",
+                        policy,
+                        "--config",
+                        path.trim(),
+                        "--",
+                        "echo",
+                        "AUTOSTART-OK",
+                    ]);
+                    let output = terminal_output(sibling)?;
+                    ensure!(
+                        output.contains("AUTOSTART-OK") && output.contains('█') == expect_qr,
+                        "unexpected QR for {policy}"
+                    );
+                }
             } else if qr.lines().next().unwrap().chars().count() <= usize::from(cols) {
                 compare_qr(&text, &qr)?;
             }
@@ -233,7 +291,7 @@ fn check_terminal(cols: u16, rows: u16, shell_lines: u16, late_gateway: bool) ->
                 !trace.contains("gateway:") && !trace.contains("后台重试"),
                 "gateway printed a diagnostic"
             );
-            if late_gateway {
+            if manual_qr {
                 let (before, request) = running
                     .split_once("confirmed:TWO")
                     .context("missing second reply")?;

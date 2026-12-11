@@ -65,7 +65,7 @@ label { display: block; font-size: 14px; font-weight: 650; margin-bottom: 9px; }
 .device-head .monitor { border-color: var(--accent); transform: scale(.8); }
 .device-head .monitor::after { border-color: var(--accent); }
 .device-head h2 { font: 650 15px var(--mono); }
-.process-row { gap: 16px; padding: 16px 20px; border-top: 1px solid var(--line); }
+.process-row { position: relative; isolation: isolate; gap: 16px; padding: 16px 20px; border-top: 1px solid var(--line); }
 .process-info { flex: 1; min-width: 0; }
 .process-info strong, .process-info small { display: block; }
 .process-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -77,7 +77,10 @@ label { display: block; font-size: 14px; font-weight: 650; margin-bottom: 9px; }
 .state::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; background: #39815a; }
 .state.off::before { background: #829087; }
 .row-link { font-size: 13px; min-width: 65px; text-align: right; }
-.rename-session { flex: none; font-size: 13px; padding-block: 7px; }
+a.row-link::after { content: ""; position: absolute; inset: 0; }
+a.row-link:focus-visible { outline: none; }
+a.row-link:focus-visible::after { outline: 3px solid #4f9778; outline-offset: -3px; }
+.rename-session { z-index: 1; flex: none; font-size: 13px; padding-block: 7px; }
 #rename-dialog { width: min(24rem, calc(100% - 32px)); padding: 24px; color: var(--ink); border: 1px solid var(--line); border-radius: 12px; }
 #rename-dialog::backdrop { background: rgb(20 38 30 / 38%); }
 #rename-form label { margin-top: 20px; }
@@ -131,6 +134,7 @@ body.in-terminal > .masthead { display: none; }
   .brand-rule, .brand > span:last-child { display: none; }
 }
 @media (pointer: coarse), (max-width: 768px) {
+  .rename-session { min-height: 44px; padding-inline: 8px; }
   body.in-terminal { overflow: hidden; background: #16213e; }
   body.in-terminal main {
     position: fixed;

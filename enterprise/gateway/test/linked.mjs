@@ -45,6 +45,10 @@ if (process.argv[2] === '--shell') {
   process.stdout.write('\x1b]2;MCC title\x07\r\nMCC-READY\r\n');
   createInterface({ input: process.stdin }).on('line', text => {
     if (text === 'auto') {
+      const nested = spawnSync(process.argv[3], ['--autostart', 'first', '--mode', 'enterprise', '--config', 'missing.toml'],
+        { encoding: 'utf8', timeout: 3000 });
+      assert.equal(nested.status, 0, 'shell startup inside my-cc must return immediately');
+      assert.equal(nested.stdout + nested.stderr, '');
       const child = spawnSync(process.argv[3], ['--qr', 'auto'], { stdio: ['ignore', 'inherit', 'inherit'], timeout: 5000 });
       assert.equal(child.status, 0, 'automatic QR command failed');
     }
@@ -66,7 +70,8 @@ if (process.argv[2] === '--shell') {
   const sleep = ms => new Promise(ok => setTimeout(ok, ms));
   const post = (path, data) => fetch(origin + path, { method:'POST', headers:{ Origin:origin, 'Content-Type':'application/json', Connection:'close' }, body:JSON.stringify(data) });
   const processes = async cookie => (await (await fetch(origin + '/api/processes', { headers:{ Cookie:cookie, Connection:'close' } })).json()).processes;
-  const lateGateway = process.argv[2] === '--late-gateway';
+  const lateGateway = process.argv.includes('--late-gateway');
+  const manualQr = process.argv.includes('--manual-qr');
   const control = createInterface({ input: process.stdin });
   const commands = control[Symbol.asyncIterator]();
   try {
@@ -124,7 +129,7 @@ if (process.argv[2] === '--shell') {
     const positionIn = (trace, marker) => outputPosition(Terminal, trace, cols, rows, marker);
     const firstLine = await positionIn(host.trace, 'MCC-READY');
     const firstReply = await positionIn(host.trace, 'confirmed:ONE');
-    if (!lateGateway) assert.ok(firstLine[1] > 1, 'host output starts below the QR');
+    if (!manualQr) assert.ok(firstLine[1] > 1, 'host output starts below the QR');
     assert.deepEqual(await positionIn(first, 'MCC-READY'), firstLine, 'browser and host cursor differ');
     assert.deepEqual(await positionIn(first, 'confirmed:ONE'), firstReply, 'live input echo is offset');
     while (!(await processes(cookie)).some(p => p.title === 'MCC title')) await sleep(50);
@@ -142,7 +147,7 @@ if (process.argv[2] === '--shell') {
     while (!(await processes(cookie)).some(p => p.id === id && p.online && p.title === 'MCC title')) await sleep(100);
     assert.equal((await processes(cookie)).find(p => p.id === id).startFolder, registered.startFolder);
     await exchange('two', seq);
-    if (lateGateway) {
+    if (manualQr) {
       const sibling = new WebSocket(origin.replace('http:', 'ws:') + '/agent', { headers: { Authorization: 'Bearer ' + key } });
       try {
         await once(sibling, 'open');
