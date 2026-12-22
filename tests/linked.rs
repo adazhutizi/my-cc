@@ -85,19 +85,66 @@ fn terminal_output(mut cmd: CommandBuilder) -> Result<String> {
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "QR command failed");
+            ensure!(status.success(), "terminal command failed");
             break;
         }
         if start.elapsed() > Duration::from_secs(10) {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("QR command timed out");
+            bail!("terminal command timed out");
         }
         std::thread::sleep(Duration::from_millis(25));
     }
     drop(pair.master);
     let bytes = rx.recv_timeout(Duration::from_secs(3))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(windows)]
+#[test]
+fn conpty_line_feed_preserves_column() -> Result<()> {
+    use my_cc::terminal::TerminalGuard;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, ReadConsoleOutputCharacterW, SetConsoleMode, COORD,
+        DISABLE_NEWLINE_AUTO_RETURN, STD_OUTPUT_HANDLE,
+    };
+
+    // Run in a private console so the test can change modes and inspect the screen.
+    const PROBE: &str = "MCC_TEST_CONPTY_LF";
+    if std::env::var_os(PROBE).is_none() {
+        let mut cmd = CommandBuilder::new(std::env::current_exe()?);
+        cmd.args(["--exact", "conpty_line_feed_preserves_column"]);
+        cmd.env(PROBE, "1");
+        let output = terminal_output(cmd)?;
+        ensure!(output.contains("screen checked"), "{output}");
+        return Ok(());
+    }
+
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    let mut mode = 0;
+    ensure!(unsafe { GetConsoleMode(handle, &mut mode) } != 0);
+    let original = mode & !DISABLE_NEWLINE_AUTO_RETURN;
+    ensure!(unsafe { SetConsoleMode(handle, original) } != 0);
+    let guard = TerminalGuard::enter_raw_mode()?;
+    // ConPTY emits bare LF for a move down at the same column. A later
+    // erase from column 6 must leave no text at the left edge.
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(b"\x1b[2J\x1b[H  new\nghost\x1b[2;6H\x1b[K\r\nnext")?;
+    stdout.flush()?;
+    for (row, expected) in [(0, "  new"), (1, "     "), (2, "next ")] {
+        let mut cells = [0; 5];
+        let mut read = 0;
+        let start = COORD { X: 0, Y: row };
+        let ok =
+            unsafe { ReadConsoleOutputCharacterW(handle, cells.as_mut_ptr(), 5, start, &mut read) };
+        ensure!(ok != 0 && read == 5);
+        assert_eq!(String::from_utf16(&cells)?, expected, "row {row}");
+    }
+    drop(guard);
+    ensure!(unsafe { GetConsoleMode(handle, &mut mode) } != 0);
+    ensure!(mode == original);
+    stdout.write_all(b"screen checked\r\n")?;
+    Ok(())
 }
 
 fn check_reprinted_qr(config: &str, expected: &str) -> Result<()> {

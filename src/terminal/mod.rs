@@ -43,15 +43,15 @@ impl ConsoleMode {
 
 pub struct TerminalGuard {
     #[cfg(windows)]
-    input_mode: Option<windows::InputModeGuard>,
+    modes: Option<[windows::ModeGuard; 2]>,
 }
 
 impl TerminalGuard {
     pub fn enter_raw_mode() -> Result<Self> {
         terminal::enable_raw_mode()?;
         #[cfg(windows)]
-        let input_mode = match windows::enable_virtual_terminal_input() {
-            Ok(mode) => Some(mode),
+        let modes = match windows::enable_virtual_terminal() {
+            Ok(modes) => Some(modes),
             Err(err) => {
                 let _ = terminal::disable_raw_mode();
                 return Err(err.into());
@@ -60,7 +60,7 @@ impl TerminalGuard {
 
         Ok(TerminalGuard {
             #[cfg(windows)]
-            input_mode,
+            modes,
         })
     }
 }
@@ -68,9 +68,7 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
-        if let Some(input_mode) = self.input_mode.take() {
-            input_mode.restore();
-        }
+        drop(self.modes.take());
 
         let _ = terminal::disable_raw_mode();
     }

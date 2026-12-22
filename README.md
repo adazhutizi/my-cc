@@ -44,6 +44,28 @@ my-cc -- vim /path/to/file
 
 使用 token 时需带上查询参数：`http://localhost:8080?token=mysecret`
 
+### Linux AMD64 预编译包
+
+在 x86-64 Linux 或 WSL 的 Linux 环境中，按系统依赖选择一个压缩包。
+
+| 压缩包 | 适用环境 |
+|---|---|
+| `my-cc-linux-amd64.tar.gz` | 标准版，依赖 glibc、OpenSSL 3 等系统动态库，包体较小 |
+| `my-cc-linux-amd64-static.tar.gz` | 静态版，适合缺少上述动态库或不便安装依赖的机器 |
+
+在压缩包所在目录运行以下命令。使用标准版时，把文件名中的 `-static` 去掉。
+
+```sh
+tar -xzf my-cc-linux-amd64-static.tar.gz
+./my-cc claude
+```
+
+### Windows 滚动时行首出现残留文字
+
+如果 Claude Code 等程序滚动或局部刷新后，行首仍有旧文字，请更新 `my-cc.exe` 并重新启动会话。修复只涉及 Windows 本地终端，无需重新部署网关或网页。
+
+在 Windows 中运行 `my-cc wsl` 时，更新 Windows 客户端即可。在 WSL 内直接运行 Linux 版 `my-cc` 时，和原生 Linux、macOS 一样使用 Unix PTY，无需为此问题更新。
+
 ## 启动模式
 
 `my-cc` 每次启动只选择一种模式。命令行 `--mode` 优先，其次读取客户端 TOML 顶层的 `mode`。没有配置文件或省略 `mode` 时使用个人模式，即使文件中已保存网关地址和密钥。
@@ -155,7 +177,7 @@ Claude Code、Codex 等程序可以在任务完成或需要输入时发出终端
 - **Event Bus** — tokio channels：broadcast 分发输出，mpsc 合并输入，并保留最近 PTY 输出用于 Web 端回放
 - **Network Server** — hyper 提供 HTTP 静态页面 + hyper-tungstenite 处理 WebSocket
 - **Web Frontend** — xterm.js 渲染终端，二进制 WebSocket 协议通信；保持服务端 PTY 行列数不变，按浏览器可用宽度等比缩放显示，并在移动端提供快捷操作按钮
-- **Terminal** — 跨平台终端控制：Unix 通过 SIGWINCH 监听窗口变化；Windows 通过轮询检测窗口变化，并启用 VT input 保留 Esc、Shift+Tab 等终端按键序列
+- **Terminal** — Unix 通过 `SIGWINCH` 监听窗口变化。Windows 轮询窗口大小，并在交互会话中启用 VT 输入和输出，保留 Esc、Shift+Tab 等按键序列。输出端启用 `DISABLE_NEWLINE_AUTO_RETURN`，使 ConPTY 发出的单独换行符（LF）下移光标时保留当前列，避免后续局部清行遗漏行首文字。会话退出时恢复原有输出模式。
 
 ### 二进制 WebSocket 协议
 
@@ -223,7 +245,7 @@ src/
 │   ├── mod.rs     # raw mode、本地终端转发
 │   ├── signals.rs # 解析企业会话标题、焦点报告和提醒
 │   ├── unix.rs    # SIGWINCH 监听窗口变化
-│   └── windows.rs # 轮询检测窗口变化，启用 Windows VT input
+│   └── windows.rs # 轮询检测窗口变化，管理 Windows VT 输入和输出模式
 └── server.rs      # HTTP + WebSocket 服务
 static/
 ├── index.html     # 两种模式共用的 xterm.js 页面
@@ -258,7 +280,7 @@ cargo run -- /bin/sh
 - [hyper](https://hyper.rs) + [hyper-tungstenite](https://docs.rs/hyper-tungstenite) — HTTP/WebSocket 服务
 - [xterm.js](https://xtermjs.org) — 浏览器终端渲染
 - [clap](https://docs.rs/clap) — CLI 参数解析
-- [windows-sys](https://docs.rs/windows-sys) — Windows 控制台 VT input 模式
+- [windows-sys](https://docs.rs/windows-sys) — Windows 控制台 VT 输入和输出模式
 
 ## License
 

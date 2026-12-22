@@ -46,6 +46,28 @@ In personal mode, open `http://localhost:8080` in a browser to view the synchron
 
 When using a token, include it as a query parameter: `http://localhost:8080?token=mysecret`
 
+### Linux AMD64 packages
+
+On x86-64 Linux, including Linux distributions running under WSL, choose a package based on the libraries available on the host.
+
+| Archive | When to use it |
+|---|---|
+| `my-cc-linux-amd64.tar.gz` | The smaller standard build uses system libraries including glibc and OpenSSL 3. |
+| `my-cc-linux-amd64-static.tar.gz` | Use the static build if those libraries are missing or difficult to install. |
+
+Run these commands in the directory containing the archive. For the standard build, omit `-static` from the filename.
+
+```sh
+tar -xzf my-cc-linux-amd64-static.tar.gz
+./my-cc claude
+```
+
+### Stray text at the left edge when scrolling on Windows
+
+If Claude Code or another terminal program leaves old text at the start of a line after scrolling or a partial redraw, update `my-cc.exe` and restart the session. The fix applies only to the local Windows terminal. You can leave the gateway and web client unchanged.
+
+If you launch WSL with `my-cc wsl` on Windows, update the Windows client. The Linux build running inside WSL uses a Unix PTY, as do native Linux and macOS clients. These clients need no update for this issue.
+
 ## Startup mode
 
 `my-cc` selects one mode per process. The `--mode` flag takes precedence over the top-level TOML field `mode`. A missing file or omitted field defaults to `personal`, including files containing saved gateway credentials.
@@ -157,7 +179,7 @@ The diagram shows personal mode. Enterprise mode shares the same PTY and browser
 - **Event Bus** — Tokio channels: `broadcast` distributes output, `mpsc` merges input, and retains recent PTY output for Web client replay
 - **Network Server** — `hyper` serves static HTTP pages + `hyper-tungstenite` handles WebSocket connections
 - **Web Frontend** — `xterm.js` renders the terminal, communicating via a binary WebSocket protocol; maintains the server PTY's rows/cols while proportionally scaling the display to available browser width, and provides shortcut buttons on mobile
-- **Terminal** — Cross-platform terminal control: Unix listens for window changes via `SIGWINCH`; Windows polls for window changes and enables VT input to preserve terminal key sequences like Esc and Shift+Tab
+- **Terminal** — Unix listens for window changes via `SIGWINCH`. Windows polls for window changes and enables VT input and output during interactive sessions. VT input preserves key sequences such as Esc and Shift+Tab. With `DISABLE_NEWLINE_AUTO_RETURN` enabled, a bare line feed (LF) from ConPTY moves the cursor down in the same column. This keeps text within the area that subsequent partial erases clear. The client restores the original output mode on exit.
 
 ### Binary WebSocket Protocol
 
@@ -225,7 +247,7 @@ src/
 │   ├── mod.rs     # raw mode, local terminal forwarding
 │   ├── signals.rs # Enterprise session titles, focus reports, and alerts
 │   ├── unix.rs    # SIGWINCH window change listening
-│   └── windows.rs # Polling for window changes, enables Windows VT input
+│   └── windows.rs # Window size polling and Windows VT input and output modes
 └── server.rs      # HTTP + WebSocket server
 static/
 ├── index.html     # xterm.js page shared by both modes
@@ -260,7 +282,7 @@ To run the browser input method regression tests, run `python -m http.server 800
 - [hyper](https://hyper.rs) + [hyper-tungstenite](https://docs.rs/hyper-tungstenite) — HTTP/WebSocket server
 - [xterm.js](https://xtermjs.org) — Browser terminal rendering
 - [clap](https://docs.rs/clap) — CLI argument parsing
-- [windows-sys](https://docs.rs/windows-sys) — Windows console VT input mode
+- [windows-sys](https://docs.rs/windows-sys) — Windows console VT input and output modes
 
 ## License
 

@@ -1,7 +1,9 @@
 use tokio::time::{Duration, MissedTickBehavior};
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console::{
-    GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_INPUT, STD_INPUT_HANDLE,
+    GetConsoleMode, GetStdHandle, SetConsoleMode, DISABLE_NEWLINE_AUTO_RETURN,
+    ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 
 use crate::bus::EventBus;
@@ -11,7 +13,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 #[cfg(feature = "client")]
 pub(super) fn cursor_position() -> Option<(u16, u16)> {
     use windows_sys::Win32::System::Console::{
-        GetConsoleScreenBufferInfo, CONSOLE_SCREEN_BUFFER_INFO, STD_OUTPUT_HANDLE,
+        GetConsoleScreenBufferInfo, CONSOLE_SCREEN_BUFFER_INFO,
     };
     let mut screen = CONSOLE_SCREEN_BUFFER_INFO::default();
     if unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut screen) } == 0 {
@@ -41,22 +43,33 @@ pub(super) async fn watch_size(bus: &EventBus) {
     }
 }
 
-pub struct InputModeGuard {
-    handle: windows_sys::Win32::Foundation::HANDLE,
+pub(super) struct ModeGuard {
+    handle: HANDLE,
     original_mode: u32,
 }
 
-impl InputModeGuard {
-    pub fn restore(self) {
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
         unsafe {
             let _ = SetConsoleMode(self.handle, self.original_mode);
         }
     }
 }
 
-pub fn enable_virtual_terminal_input() -> std::io::Result<InputModeGuard> {
+pub(super) fn enable_virtual_terminal() -> std::io::Result<[ModeGuard; 2]> {
+    let input = enable_mode(STD_INPUT_HANDLE, ENABLE_VIRTUAL_TERMINAL_INPUT)?;
+    // ConPTY uses bare LF to move down without changing columns. An implicit
+    // CR would put text at the left edge, outside subsequent partial erases.
+    let output = enable_mode(
+        STD_OUTPUT_HANDLE,
+        ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN,
+    )?;
+    Ok([input, output])
+}
+
+fn enable_mode(stream: STD_HANDLE, flags: u32) -> std::io::Result<ModeGuard> {
     unsafe {
-        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        let handle = GetStdHandle(stream);
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
         }
@@ -66,12 +79,12 @@ pub fn enable_virtual_terminal_input() -> std::io::Result<InputModeGuard> {
             return Err(std::io::Error::last_os_error());
         }
 
-        let new_mode = original_mode | ENABLE_VIRTUAL_TERMINAL_INPUT;
+        let new_mode = original_mode | flags;
         if SetConsoleMode(handle, new_mode) == 0 {
             return Err(std::io::Error::last_os_error());
         }
 
-        Ok(InputModeGuard {
+        Ok(ModeGuard {
             handle,
             original_mode,
         })
